@@ -1,1232 +1,992 @@
 <?php
 /**
- * Stock Price Sync Module
+ * Stock & Price Synchronizer — stock y precios de la tienda principal a sus tiendas hijas, por referencia.
  *
- * @author      Developer
- * @copyright   2023 Your Company
- * @license     http://opensource.org/licenses/afl-3.0.php  Academic Free License (AFL 3.0)
+ * @author    josra
+ * @license   Propietario
  */
 
 if (!defined('_PS_VERSION_')) {
     exit;
 }
 
-require_once(dirname(__FILE__).'/classes/SPSRemoteShop.php');
-require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
+require_once dirname(__FILE__) . '/classes/StockpricesyncUpdater.php';
+require_once dirname(__FILE__) . '/classes/SpsLoader.php';
 
 class StockPriceSync extends Module
 {
+    const MODULE_VERSION = '2.1.0';
+    const VERSION_SCHEMA = '2.0.0';
+
+    private $msgs = array('ok' => array(), 'warning' => array(), 'error' => array());
+
     public function __construct()
     {
         $this->name = 'stockpricesync';
         $this->tab = 'administration';
-        $this->version = '1.0.0';
-        $this->author = 'Your Company';
-        $this->need_instance = 1;
-        $this->ps_versions_compliancy = [
-            'min' => '1.7.0.0',
-            'max' => '8.99.99',
-        ];
+        $this->version = self::MODULE_VERSION;
+        $this->author = 'josra';
+        $this->need_instance = 0;
+        $this->ps_versions_compliancy = array('min' => '1.7.0.0', 'max' => _PS_VERSION_);
         $this->bootstrap = true;
 
         parent::__construct();
 
-        $this->displayName = $this->l('Stock & Price Synchronizer');
-        $this->description = $this->l('Synchronizes stock and prices between independent PrestaShop stores.');
-
-        $this->confirmUninstall = $this->l('Are you sure you want to uninstall this module?');
+        $this->displayName = $this->l('Sincronizador de stock y precios');
+        $this->description = $this->l('Envía stock, precios y precios especiales de la tienda principal a sus tiendas hijas, emparejando por referencia.');
+        $this->confirmUninstall = $this->l('Se borrarán las tiendas hijas, la cola y los registros. ¿Seguro?');
     }
 
-    /**
-     * Install the module
-     */
+    // =====================================================================
+    // INSTALACIÓN
+    // =====================================================================
+
     public function install()
     {
-        if (!parent::install()) {
+        if (!parent::install() || !SpsSchema::create()) {
             return false;
         }
-
-        // Create database tables
-        if (!$this->createTables()) {
-            return false;
+        foreach (array(
+            'STOCKPRICESYNC_SHOP_TYPE' => '',
+            'STOCKPRICESYNC_MAIN_SHOP_URL' => '',
+            'STOCKPRICESYNC_API_KEY' => '',
+            'STOCKPRICESYNC_SHOP_NAME' => Configuration::get('PS_SHOP_NAME'),
+            'STOCKPRICESYNC_SYNC_STOCK' => 1,
+            'STOCKPRICESYNC_SYNC_PRICE' => 1,
+            'STOCKPRICESYNC_REAL_TIME_SYNC' => 1,
+            'STOCKPRICESYNC_BATCH_SIZE' => 25,
+            'STOCKPRICESYNC_VERIFY_SSL' => 1,
+        ) as $k => $v) {
+            Configuration::updateValue($k, $v);
         }
-
-        // Register hooks
-        if (!$this->registerHook('actionUpdateQuantity') ||
-            !$this->registerHook('actionProductUpdate') ||
-            !$this->registerHook('actionObjectStockAvailableUpdateAfter') ||
-            !$this->registerHook('actionObjectProductUpdateAfter') ||
-            !$this->registerHook('actionObjectSpecificPriceUpdateAfter') ||
-            !$this->registerHook('actionProductPriceUpdateAfter') ||
-            !$this->registerHook('displayBackOfficeHeader') ||
-            !$this->registerHook('actionAdminControllerSetMedia')) {
-            return false;
-        }
-
-        // Default configuration
-        Configuration::updateValue('STOCKPRICESYNC_SHOP_TYPE', ''); // Empty = not configured
-        Configuration::updateValue('STOCKPRICESYNC_MAIN_SHOP_URL', '');
-        Configuration::updateValue('STOCKPRICESYNC_API_KEY', '');
-        Configuration::updateValue('STOCKPRICESYNC_SHOP_NAME', Configuration::get('PS_SHOP_NAME'));
-        Configuration::updateValue('STOCKPRICESYNC_SYNC_STOCK', 1); // Enable stock sync by default
-        Configuration::updateValue('STOCKPRICESYNC_SYNC_PRICE', 1); // Enable price sync by default
-        Configuration::updateValue('STOCKPRICESYNC_REAL_TIME_SYNC', 1); // Enable real time sync by default
-        Configuration::updateValue('STOCKPRICESYNC_BATCH_SIZE', 50); // Default batch size
-        Configuration::updateValue('STOCKPRICESYNC_VERIFY_SSL', 1); // Verify SSL by default
-
-        return true;
+        Configuration::deleteByName(SpsSchema::MIGRATION_FLAG);
+        SpsSchema::repair();
+        return $this->syncHooks();
     }
 
-    /**
-     * Uninstall the module
-     */
+    public function getUpdater()
+    {
+        return new StockpricesyncUpdater($this);
+    }
+
     public function uninstall()
     {
-        // Drop tables
-        if (!$this->dropTables()) {
-            return false;
+        $this->getUpdater()->notifyUninstall();
+        SpsSchema::drop();
+        foreach (array('SHOP_TYPE', 'MAIN_SHOP_URL', 'API_KEY', 'SHOP_NAME', 'SYNC_STOCK', 'SYNC_PRICE', 'REAL_TIME_SYNC', 'BATCH_SIZE',
+            'VERIFY_SSL', 'CRON_TOKEN', 'LOG_DAYS', 'NIGHTLY', 'NIGHTLY_LAST', 'RULE_PERCENT', 'RULE_FIXED', 'RULE_ROUNDING', 'PRICE_OWNER',
+            'MASTER_RULE', 'MAIN_VERSION', 'MAIN_NAME', 'LAST_RECEIVED', 'LAST_CRON', 'SCHEMA_2') as $k) {
+            Configuration::deleteByName('STOCKPRICESYNC_' . $k);
         }
-
-        // Delete configuration
-        $configVars = [
-            'STOCKPRICESYNC_SHOP_TYPE',
-            'STOCKPRICESYNC_MAIN_SHOP_URL',
-            'STOCKPRICESYNC_API_KEY',
-            'STOCKPRICESYNC_SHOP_NAME',
-            'STOCKPRICESYNC_SYNC_STOCK',
-            'STOCKPRICESYNC_SYNC_PRICE',
-            'STOCKPRICESYNC_REAL_TIME_SYNC',
-            'STOCKPRICESYNC_BATCH_SIZE',
-            'STOCKPRICESYNC_VERIFY_SSL'
-        ];
-
-        foreach ($configVars as $configVar) {
-            Configuration::deleteByName($configVar);
+        foreach (array('TS', 'INFO', 'SU', 'LT') as $k) {
+            Configuration::deleteByName('STOCKPRICESYNC_UPD_' . $k);
         }
-
         return parent::uninstall();
     }
 
-    /**
-     * Create database tables
-     */
-    private function createTables()
+    public function syncHooks()
     {
-        $sql = [];
-
-        // Remote shops table
-        $sql[] = 'CREATE TABLE IF NOT EXISTS `'._DB_PREFIX_.'stockpricesync_shop` (
-            `id_shop_remote` INT(10) UNSIGNED NOT NULL AUTO_INCREMENT,
-            `name` VARCHAR(255) NOT NULL,
-            `url` VARCHAR(255) NOT NULL,
-            `api_key` VARCHAR(255) NOT NULL,
-            `active` TINYINT(1) UNSIGNED NOT NULL DEFAULT 1,
-            `sync_stock` TINYINT(1) UNSIGNED NOT NULL DEFAULT 1,
-            `sync_price` TINYINT(1) UNSIGNED NOT NULL DEFAULT 1, 
-            `price_percentage` DECIMAL(5,2) NOT NULL DEFAULT 0.00,
-            `date_add` DATETIME NOT NULL,
-            `date_upd` DATETIME NOT NULL,
-            PRIMARY KEY (`id_shop_remote`)
-        ) ENGINE='._MYSQL_ENGINE_.' DEFAULT CHARSET=utf8;';
-
-        // Sync queue table
-        $sql[] = 'CREATE TABLE IF NOT EXISTS `'._DB_PREFIX_.'stockpricesync_queue` (
-            `id_queue` INT(10) UNSIGNED NOT NULL AUTO_INCREMENT,
-            `id_shop_remote` INT(10) UNSIGNED DEFAULT NULL,
-            `product_reference` VARCHAR(64) NOT NULL,
-            `combination_reference` VARCHAR(64) DEFAULT NULL,
-            `sync_type` ENUM("stock", "price", "both") NOT NULL DEFAULT "both",
-            `quantity` INT(11) DEFAULT NULL,
-            `price` DECIMAL(20,6) DEFAULT NULL,
-            `specific_price` TEXT DEFAULT NULL,
-            `priority` TINYINT(1) UNSIGNED NOT NULL DEFAULT 1,
-            `status` ENUM("pending", "processing", "completed", "error") NOT NULL DEFAULT "pending",
-            `attempts` TINYINT(1) UNSIGNED NOT NULL DEFAULT 0,
-            `date_add` DATETIME NOT NULL,
-            `date_upd` DATETIME NOT NULL,
-            PRIMARY KEY (`id_queue`),
-            INDEX `product_idx` (`product_reference`, `combination_reference`),
-            INDEX `status_idx` (`status`)
-        ) ENGINE='._MYSQL_ENGINE_.' DEFAULT CHARSET=utf8;';
-
-        // Sync log table
-$sql[] = 'CREATE TABLE IF NOT EXISTS `'._DB_PREFIX_.'stockpricesync_log` (
-    `id_log` INT(10) UNSIGNED NOT NULL AUTO_INCREMENT,
-    `id_shop_remote` INT(10) UNSIGNED DEFAULT NULL,
-    `sync_type` ENUM("stock", "price", "both") NOT NULL DEFAULT "both",
-    `product_reference` VARCHAR(64) DEFAULT NULL,
-    `combination_reference` VARCHAR(64) DEFAULT NULL,
-    `quantity_old` INT(11) DEFAULT NULL,
-    `quantity_new` INT(11) DEFAULT NULL,
-    `price_old` DECIMAL(20,6) DEFAULT NULL,
-    `price_new` DECIMAL(20,6) DEFAULT NULL,
-    `status` TINYINT(1) NOT NULL DEFAULT 0,
-    `message` TEXT DEFAULT NULL,
-    `log_level` TINYINT(1) UNSIGNED NOT NULL DEFAULT 1,
-    `date_add` DATETIME NOT NULL,
-    PRIMARY KEY (`id_log`),
-    INDEX `shop_product_idx` (`id_shop_remote`, `product_reference`),
-    INDEX `date_idx` (`date_add`),
-    INDEX `status_idx` (`status`),
-    INDEX `log_level_idx` (`log_level`)
-) ENGINE='._MYSQL_ENGINE_.' DEFAULT CHARSET=utf8;';
-
-        // Execute queries
-        foreach ($sql as $query) {
-            if (!Db::getInstance()->execute($query)) {
-                return false;
+        $want = array(
+            'actionUpdateQuantity', 'actionObjectStockAvailableUpdateAfter', 'actionObjectProductUpdateAfter',
+            'actionObjectCombinationUpdateAfter', 'actionObjectSpecificPriceAddAfter', 'actionObjectSpecificPriceUpdateAfter',
+            'actionObjectSpecificPriceDeleteAfter', 'displayBackOfficeHeader',
+        );
+        $ok = true;
+        foreach ($want as $h) {
+            if (!$this->isRegisteredInHook($h)) {
+                $ok = $this->registerHook($h) && $ok;
             }
         }
-
-        return true;
+        // 1.x: duplicaban envíos (actionAdminControllerSetMedia lo usa ahora el aviso de actualizaciones)
+        foreach (array('actionProductUpdate', 'actionProductPriceUpdateAfter') as $h) {
+            if ($this->isRegisteredInHook($h)) {
+                $this->unregisterHook($h);
+            }
+        }
+        return $this->getUpdater()->registerHooks() && $ok;
     }
 
-    /**
-     * Drop database tables
-     */
-    private function dropTables()
+    // =====================================================================
+    // HOOKS (solo la principal; solo apuntan en la cola)
+    // =====================================================================
+
+    private function isMain()
     {
-        $sql = [
-            'DROP TABLE IF EXISTS `'._DB_PREFIX_.'stockpricesync_shop`',
-            'DROP TABLE IF EXISTS `'._DB_PREFIX_.'stockpricesync_queue`',
-            'DROP TABLE IF EXISTS `'._DB_PREFIX_.'stockpricesync_log`'
-        ];
-
-        foreach ($sql as $query) {
-            if (!Db::getInstance()->execute($query)) {
-                return false;
-            }
-        }
-
-        return true;
+        return Configuration::get('STOCKPRICESYNC_SHOP_TYPE') === 'MAIN' && Configuration::get('STOCKPRICESYNC_REAL_TIME_SYNC');
     }
 
-    /**
-     * Module configuration page
-     */
-    public function getContent()
-    {
-        $output = '';
-        $errors = array();
-        $confirmations = array();
-
-        // Get shop type and if it's configured
-        $shop_type = Configuration::get('STOCKPRICESYNC_SHOP_TYPE');
-        $shop_configured = !empty($shop_type);
-
-        // Reset shop type (completely reset module)
-        if (Tools::isSubmit('submit_shop_type') && Tools::getValue('STOCKPRICESYNC_SHOP_TYPE') === '') {
-            // If already configured, reset everything
-            if ($shop_configured) {
-                $this->resetSyncData();
-                Configuration::updateValue('STOCKPRICESYNC_SHOP_TYPE', '');
-                Configuration::updateValue('STOCKPRICESYNC_MAIN_SHOP_URL', '');
-                Configuration::updateValue('STOCKPRICESYNC_API_KEY', '');
-                $confirmations[] = $this->l('All synchronization data has been deleted.');
-                $shop_configured = false;
-                $shop_type = '';
-            }
-        }
-        // Set shop type
-        elseif (Tools::isSubmit('submit_shop_type')) {
-            $new_shop_type = Tools::getValue('STOCKPRICESYNC_SHOP_TYPE');
-            if (!empty($new_shop_type)) {
-                Configuration::updateValue('STOCKPRICESYNC_SHOP_TYPE', $new_shop_type);
-                $confirmations[] = $this->l('Shop type has been configured successfully.');
-                $shop_type = $new_shop_type;
-                $shop_configured = true;
-            } else {
-                $errors[] = $this->l('You must select a shop type.');
-            }
-        }
-
-        // Process main shop configuration
-        if (Tools::isSubmit('submit_main_config') && $shop_type == 'MAIN') {
-            $sync_stock = (int)Tools::getValue('STOCKPRICESYNC_SYNC_STOCK');
-            $sync_price = (int)Tools::getValue('STOCKPRICESYNC_SYNC_PRICE');
-            $real_time_sync = (int)Tools::getValue('STOCKPRICESYNC_REAL_TIME_SYNC');
-            $batch_size = (int)Tools::getValue('STOCKPRICESYNC_BATCH_SIZE');
-            
-            Configuration::updateValue('STOCKPRICESYNC_SYNC_STOCK', $sync_stock);
-            Configuration::updateValue('STOCKPRICESYNC_SYNC_PRICE', $sync_price);
-            Configuration::updateValue('STOCKPRICESYNC_REAL_TIME_SYNC', $real_time_sync);
-            Configuration::updateValue('STOCKPRICESYNC_BATCH_SIZE', $batch_size);
-            
-            $confirmations[] = $this->l('Main shop configuration has been updated successfully.');
-        }
-
-        // Process child shop configuration
-        if (Tools::isSubmit('submit_child_config') && $shop_type == 'CHILD') {
-            $main_shop_url = Tools::getValue('STOCKPRICESYNC_MAIN_SHOP_URL');
-            $api_key = Tools::getValue('STOCKPRICESYNC_API_KEY');
-            $shop_name = Tools::getValue('STOCKPRICESYNC_SHOP_NAME');
-            $verify_ssl = (int)Tools::getValue('STOCKPRICESYNC_VERIFY_SSL');
-            
-            if (empty($main_shop_url) || !Validate::isUrl($main_shop_url)) {
-                $errors[] = $this->l('Main shop URL is not valid.');
-            } elseif (empty($api_key)) {
-                $errors[] = $this->l('API Key is not valid.');
-            } elseif (empty($shop_name)) {
-                $errors[] = $this->l('Shop name is not valid.');
-            } else {
-                Configuration::updateValue('STOCKPRICESYNC_MAIN_SHOP_URL', $main_shop_url);
-                Configuration::updateValue('STOCKPRICESYNC_API_KEY', $api_key);
-                Configuration::updateValue('STOCKPRICESYNC_SHOP_NAME', $shop_name);
-                Configuration::updateValue('STOCKPRICESYNC_VERIFY_SSL', $verify_ssl);
-                $confirmations[] = $this->l('Child shop configuration has been updated successfully.');
-            }
-        }
-
-        // Ajax handling for API key generation
-        if (Tools::isSubmit('ajax') && Tools::getValue('action') == 'generateApiKey' && Tools::getValue('ajax') == 1) {
-            $this->ajaxProcessGenerateApiKey();
-            die();
-        }
-
-        // Process manual synchronization actions
-        if ($shop_configured) {
-            if ($shop_type == 'CHILD') {
-                // Child shop - request stock & prices
-                if (Tools::isSubmit('request_stock_prices')) {
-                    // Load request service and request updates
-                    require_once(dirname(__FILE__).'/services/StockPriceRequestService.php');
-                    $requestService = new StockPriceRequestService();
-                    $result = $requestService->requestUpdates();
-                    
-                    if ($result['success']) {
-                        $confirmations[] = $this->l('Stock and prices requested successfully.');
-                    } else {
-                        $errors[] = $this->l('Error requesting stock and prices: ') . $result['message'];
-                    }
-                }
-            } else {
-                // Main shop - add or update remote shop
-                if (Tools::isSubmit('submit_add_shop') || Tools::isSubmit('submit_edit_shop')) {
-                    $id_shop_remote = Tools::isSubmit('submit_edit_shop') ? (int)Tools::getValue('id_shop_remote') : null;
-                    $name = Tools::getValue('name');
-                    $url = Tools::getValue('url');
-                    $api_key = Tools::getValue('api_key', $this->generateApiKey());
-                    $active = (int)Tools::getValue('active', 1);
-                    $sync_stock = (int)Tools::getValue('sync_stock', 1);
-                    $sync_price = (int)Tools::getValue('sync_price', 1);
-                    $price_percentage = (float)Tools::getValue('price_percentage', 0);
-                    
-                    if (empty($name)) {
-                        $errors[] = $this->l('Shop name is required.');
-                    } elseif (empty($url) || !Validate::isUrl($url)) {
-                        $errors[] = $this->l('Shop URL is not valid.');
-                    } else {
-                        $shop = new SPSRemoteShop($id_shop_remote);
-                        
-                        if (!Validate::isLoadedObject($shop) && $id_shop_remote) {
-                            $errors[] = $this->l('Remote shop not found.');
-                        } else {
-                            $shop->name = $name;
-                            $shop->url = $url;
-                            $shop->api_key = $api_key;
-                            $shop->active = $active;
-                            $shop->sync_stock = $sync_stock;
-                            $shop->sync_price = $sync_price;
-                            $shop->price_percentage = $price_percentage;
-                            
-                            if ($id_shop_remote) {
-                                $shop->date_upd = date('Y-m-d H:i:s');
-                                if (!$shop->update()) {
-                                    $errors[] = $this->l('Error updating remote shop.');
-                                } else {
-                                    $confirmations[] = $this->l('Remote shop updated successfully.');
-                                }
-                            } else {
-                                $shop->date_add = date('Y-m-d H:i:s');
-                                $shop->date_upd = date('Y-m-d H:i:s');
-                                if (!$shop->add()) {
-                                    $errors[] = $this->l('Error adding remote shop.');
-                                } else {
-                                    $confirmations[] = $this->l('Remote shop added successfully.');
-                                }
-                            }
-                        }
-                    }
-                }
-                
-                // Delete remote shop
-                if (Tools::isSubmit('delete_shop') && Tools::isSubmit('id_shop_remote')) {
-                    $id_shop_remote = (int)Tools::getValue('id_shop_remote');
-                    $shop = new SPSRemoteShop($id_shop_remote);
-                    
-                    if (!Validate::isLoadedObject($shop)) {
-                        $errors[] = $this->l('Remote shop not found.');
-                    } else {
-                        if ($shop->delete()) {
-                            $confirmations[] = $this->l('Remote shop deleted successfully.');
-                        } else {
-                            $errors[] = $this->l('Error deleting remote shop.');
-                        }
-                    }
-                }
-                
-                // Generate new API key for a shop
-                if (Tools::isSubmit('generate_api_key') && Tools::isSubmit('id_shop_remote')) {
-                    $id_shop_remote = (int)Tools::getValue('id_shop_remote');
-                    $shop = new SPSRemoteShop($id_shop_remote);
-                    
-                    if (!Validate::isLoadedObject($shop)) {
-                        $errors[] = $this->l('Remote shop not found.');
-                    } else {
-                        $shop->api_key = $this->generateApiKey();
-                        $shop->date_upd = date('Y-m-d H:i:s');
-                        
-                        if ($shop->update()) {
-                            $confirmations[] = $this->l('API key generated successfully.');
-                        } else {
-                            $errors[] = $this->l('Error generating API key.');
-                        }
-                    }
-                }
-                
-                // Manual sync for a specific shop
-                if (Tools::isSubmit('sync_shop') && Tools::isSubmit('id_shop_remote')) {
-                    $id_shop_remote = (int)Tools::getValue('id_shop_remote');
-                    $sync_type = Tools::getValue('sync_type', 'both');
-                    
-                    $shop = new SPSRemoteShop($id_shop_remote);
-                    
-                    if (!Validate::isLoadedObject($shop)) {
-                        $errors[] = $this->l('Remote shop not found.');
-                    } else {
-                        require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
-                        $sender = new StockPriceSenderService();
-                        $result = $sender->syncShop($shop, $sync_type);
-                        
-                        if ($result['success']) {
-                            $confirmations[] = sprintf($this->l('Synchronization with shop %s completed: %s'), $shop->name, $result['message']);
-                        } else {
-                            $errors[] = sprintf($this->l('Error syncing with shop %s: %s'), $shop->name, $result['message']);
-                        }
-                    }
-                }
-                
-                // Manual sync for all shops
-                if (Tools::isSubmit('sync_all_shops')) {
-                    $sync_type = Tools::getValue('sync_type', 'both');
-                    
-                    require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
-                    $sender = new StockPriceSenderService();
-                    $result = $sender->syncAllShops($sync_type);
-                    
-                    if ($result['success']) {
-                        $confirmations[] = $this->l('Synchronization with all shops completed.') . ' ' . $result['message'];
-                    } else {
-                        $errors[] = $this->l('Error syncing with shops: ') . $result['message'];
-                    }
-                }
-            }
-        }
-// Process queue manually
-if (Tools::isSubmit('process_queue')) {
-    $items_to_process = (int)Tools::getValue('items_to_process', 50);
-    
-    require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
-    $sender = new StockPriceSenderService();
-    $result = $sender->processQueue($items_to_process);
-    
-    if ($result['success']) {
-        $confirmations[] = sprintf($this->l('Queue processed: %d items processed, %d errors'), $result['processed'], $result['errors']);
-    } else {
-        $errors[] = $this->l('Error processing queue: ') . $result['message'];
-    }
-}
-        // Display errors and confirmations
-        if (!empty($errors)) {
-            foreach ($errors as $error) {
-                $output .= $this->displayError($error);
-            }
-        }
-        
-        if (!empty($confirmations)) {
-            foreach ($confirmations as $confirmation) {
-                $output .= $this->displayConfirmation($confirmation);
-            }
-        }
-
-        // Prepare data for view
-        $view_data = [
-            'module_dir' => $this->_path,
-            'shop_type' => $shop_type,
-            'shop_configured' => $shop_configured,
-            'current_link' => $this->context->link->getAdminLink('AdminModules') . '&configure=' . $this->name,
-            'main_shop_url' => Configuration::get('STOCKPRICESYNC_MAIN_SHOP_URL'),
-            'api_key' => Configuration::get('STOCKPRICESYNC_API_KEY'),
-            'shop_name' => Configuration::get('STOCKPRICESYNC_SHOP_NAME'),
-            'sync_stock' => (bool)Configuration::get('STOCKPRICESYNC_SYNC_STOCK'),
-            'sync_price' => (bool)Configuration::get('STOCKPRICESYNC_SYNC_PRICE'),
-            'real_time_sync' => (bool)Configuration::get('STOCKPRICESYNC_REAL_TIME_SYNC'),
-            'batch_size' => (int)Configuration::get('STOCKPRICESYNC_BATCH_SIZE'),
-            'verify_ssl' => (bool)Configuration::get('STOCKPRICESYNC_VERIFY_SSL'),
-            'link' => $this->context->link,
-        ];
-
-        // Assign shop name for JavaScript in the template
-        $this->context->smarty->assign('shop_name', Configuration::get('PS_SHOP_NAME'));
-
-        // Add specific data based on shop type
-        if ($shop_configured) {
-            if ($shop_type == 'MAIN') {
-                // Get remote shops
-                $shops = Db::getInstance()->executeS('SELECT * FROM `'._DB_PREFIX_.'stockpricesync_shop` ORDER BY name ASC');
-                $this->context->smarty->assign('shops', $shops);
-                
-                // View specific shop details or edit shop form
-                if ((Tools::isSubmit('view_shop') || Tools::isSubmit('edit_shop')) && Tools::isSubmit('id_shop_remote')) {
-                    $id_shop_remote = (int)Tools::getValue('id_shop_remote');
-                    $shop = new SPSRemoteShop($id_shop_remote);
-                    
-                    if (Validate::isLoadedObject($shop)) {
-                        // Asignar la tienda directamente a Smarty para evitar problemas
-                        $this->context->smarty->assign('view_shop', $shop);
-                        
-                        if (Tools::isSubmit('edit_shop')) {
-                            $this->context->smarty->assign('edit_shop', $shop);
-                        } else {
-                            // Get sync stats for this shop
-                            $stats = [
-                                'stock_syncs' => $this->getShopSyncCount($id_shop_remote, 'stock'),
-                                'price_syncs' => $this->getShopSyncCount($id_shop_remote, 'price'),
-                                'success_rate' => $this->getShopSuccessRate($id_shop_remote),
-                                'last_sync' => $this->getLastShopSync($id_shop_remote),
-                            ];
-                            
-                            $this->context->smarty->assign('shop_stats', $stats);
-                        }
-                    }
-                }
-                // Shop list view
-                elseif (Tools::isSubmit('view_shops')) {
-                    $view_data['auto_api_key'] = $this->generateApiKey();
-                }
-                
-                // Get recent sync logs
-                $logs = Db::getInstance()->executeS('
-                    SELECT l.*, s.name as shop_name 
-                    FROM `'._DB_PREFIX_.'stockpricesync_log` l
-                    LEFT JOIN `'._DB_PREFIX_.'stockpricesync_shop` s ON (l.id_shop_remote = s.id_shop_remote)
-                    ORDER BY l.date_add DESC 
-                    LIMIT 10
-                ');
-
-                // Asignar directamente a Smarty
-                $this->context->smarty->assign('recent_logs', $logs);
-                
-                // Get sync queue status
-                $pending_count = (int)Db::getInstance()->getValue('
-                    SELECT COUNT(*) FROM `'._DB_PREFIX_.'stockpricesync_queue`
-                    WHERE status = "pending"
-                ');
-                
-                $view_data['pending_syncs'] = $pending_count;
-            } 
-            else { // CHILD shop
-                // Get recent sync logs for this shop (child receives data)
-                $logs = Db::getInstance()->executeS('
-                    SELECT * FROM `'._DB_PREFIX_.'stockpricesync_log`
-                    ORDER BY date_add DESC 
-                    LIMIT 10
-                ');
-                
-                $view_data['recent_logs'] = $logs;
-            }
-        }
-        
-        // Assign base smarty variables
-        foreach ($view_data as $key => $value) {
-            // No sobrescribir variables ya asignadas directamente
-            if (!in_array($key, ['view_shop', 'edit_shop', 'shop_stats'])) {
-                $this->context->smarty->assign($key, $value);
-            }
-        }
-        
-        // Add JS and CSS
-        $this->context->controller->addJS($this->_path . 'views/js/admin.js');
-        $this->context->controller->addCSS($this->_path . 'views/css/admin.css');
-
-        // Render template based on configuration
-        if (!$shop_configured) {
-            // Initial setup wizard
-            $output .= $this->context->smarty->fetch($this->local_path . 'views/templates/admin/setup_wizard.tpl');
-        } elseif ($shop_type == 'MAIN') {
-            if (Tools::isSubmit('view_shop') || Tools::isSubmit('edit_shop')) {
-                // Shop details/edit view
-                $output .= $this->context->smarty->fetch($this->local_path . 'views/templates/admin/shop_details.tpl');
-            }
-            elseif (Tools::isSubmit('view_logs')) {
-                // Logs view - procesamiento de filtros
-                $page = (int)Tools::getValue('page', 1);
-                $items_per_page = (int)Tools::getValue('items_per_page', 20);
-                
-                // Procesar filtros
-                $filters = array();
-                $has_active_filters = false;
-                
-                // Reset filters if requested
-                if (Tools::isSubmit('reset_filters')) {
-                    // No set filters
-                } 
-                // Process filters
-                else {
-                    if (Tools::isSubmit('filter_logs') || Tools::getValue('date_from') || Tools::getValue('date_to') || 
-                        Tools::getValue('sync_type') || Tools::getValue('status') !== '' || Tools::getValue('shop_id') || 
-                        Tools::getValue('product_reference') || Tools::getValue('log_level') !== '' || Tools::getValue('search')) {
-                        
-                        if ($date_from = Tools::getValue('date_from')) {
-                            $filters['date_from'] = pSQL($date_from);
-                            $view_data['filter_date_from'] = $date_from;
-                            $has_active_filters = true;
-                        }
-                        
-                        if ($date_to = Tools::getValue('date_to')) {
-                            $filters['date_to'] = pSQL($date_to);
-                            $view_data['filter_date_to'] = $date_to;
-                            $has_active_filters = true;
-                        }
-                        
-                        if ($sync_type = Tools::getValue('sync_type')) {
-                            $filters['sync_type'] = pSQL($sync_type);
-                            $view_data['filter_sync_type'] = $sync_type;
-                            $has_active_filters = true;
-                        }
-                        
-                        if (($status = Tools::getValue('status')) !== '' && $status !== false) {
-                            $filters['status'] = (int)$status;
-                            $view_data['filter_status'] = (int)$status;
-                            $has_active_filters = true;
-                        }
-                        
-                        if ($shop_id = Tools::getValue('shop_id')) {
-                            $filters['shop_id'] = (int)$shop_id;
-                            $view_data['filter_shop_id'] = (int)$shop_id;
-                            $has_active_filters = true;
-                        }
-                        
-                        if ($product_reference = Tools::getValue('product_reference')) {
-                            $filters['product_reference'] = pSQL($product_reference);
-                            $view_data['filter_product_reference'] = $product_reference;
-                            $has_active_filters = true;
-                        }
-                        
-                        if (($log_level = Tools::getValue('log_level')) !== '' && $log_level !== false) {
-                            $filters['log_level'] = (int)$log_level;
-                            $view_data['filter_log_level'] = (int)$log_level;
-                            $has_active_filters = true;
-                        }
-                        
-                        if ($search = Tools::getValue('search')) {
-                            $filters['search'] = pSQL($search);
-                            $view_data['filter_search'] = $search;
-                            $has_active_filters = true;
-                        }
-                    }
-                }
-                
-                $this->context->smarty->assign('has_active_filters', $has_active_filters);
-                
-                // Recuperar los logs con filtros
-                require_once(_PS_MODULE_DIR_ . 'stockpricesync/classes/SyncLog.php');
-                $logs = SyncLog::getFilteredLogs($filters, $items_per_page, ($page - 1) * $items_per_page);
-                
-                // Contar el total para la paginación
-                $total_logs = SyncLog::countFilteredLogs($filters);
-                
-                // Asignar a Smarty
-                $this->context->smarty->assign('logs', $logs);
-                $this->context->smarty->assign('pagination_page', $page);
-                $this->context->smarty->assign('pagination_items_per_page', $items_per_page);
-                $this->context->smarty->assign('pagination_total_pages', ceil($total_logs / $items_per_page));
-                
-                // Stats para el panel superior - con los mismos filtros
-                $stats = $this->getLogsStatistics($filters);
-                
-                $this->context->smarty->assign('stats', $stats);
-                
-                // Construir parámetros de URL para paginación
-                $pagination_url_params = '';
-                foreach ($filters as $key => $value) {
-                    $pagination_url_params .= '&'.$key.'='.urlencode($value);
-                }
-                $this->context->smarty->assign('pagination_url_params', $pagination_url_params);
-                
-                $output .= $this->context->smarty->fetch($this->local_path . 'views/templates/admin/logs.tpl');
-            } elseif (Tools::isSubmit('view_shops')) {
-                // Shops list view
-                $output .= $this->context->smarty->fetch($this->local_path . 'views/templates/admin/shop_list.tpl');
-            } else {
-                // Main shop dashboard
-                $output .= $this->context->smarty->fetch($this->local_path . 'views/templates/admin/main_dashboard.tpl');
-            }
-        } else {
-            if (Tools::isSubmit('view_logs')) {
-                // Logs view
-                $output .= $this->context->smarty->fetch($this->local_path . 'views/templates/admin/logs.tpl');
-            } else {
-                // Child shop dashboard
-                $output .= $this->context->smarty->fetch($this->local_path . 'views/templates/admin/child_dashboard.tpl');
-            }
-        }
-
-        return $output;
-    }
-
-    /**
-     * AJAX handler for the module
-     */
-    public function ajaxProcessGenerateApiKey()
-    {
-        header('Content-Type: application/json');
-        
-        die(json_encode([
-            'success' => true,
-            'api_key' => $this->generateApiKey()
-        ]));
-    }
-
-    /**
-     * Reset all sync data when changing shop type
-     */
-    private function resetSyncData()
-    {
-        try {
-            // Clear all tables
-            Db::getInstance()->execute('TRUNCATE TABLE `'._DB_PREFIX_.'stockpricesync_shop`');
-            Db::getInstance()->execute('TRUNCATE TABLE `'._DB_PREFIX_.'stockpricesync_queue`');
-            Db::getInstance()->execute('TRUNCATE TABLE `'._DB_PREFIX_.'stockpricesync_log`');
-            
-            return true;
-        } catch (Exception $e) {
-            return false;
-        }
-    }
-    
-    /**
-     * Generate a random API key
-     */
-    private function generateApiKey()
-    {
-        return md5(uniqid(mt_rand(), true));
-    }
-    
-   /**
-     * Get sync count for a shop by type
-     */
-    private function getShopSyncCount($id_shop_remote, $sync_type = null)
-    {
-        $id_shop_remote = (int)$id_shop_remote;
-        if (!$id_shop_remote) {
-            return 0;
-        }
-        
-        $sql = 'SELECT COUNT(*) FROM `'._DB_PREFIX_.'stockpricesync_log` 
-                WHERE id_shop_remote = '.$id_shop_remote;
-        
-        if ($sync_type) {
-            $sql .= ' AND sync_type = "'.pSQL($sync_type).'"';
-        }
-        
-        return (int)Db::getInstance()->getValue($sql);
-    }
-    
-    /**
-     * Get success rate for a shop
-     */
-    private function getShopSuccessRate($id_shop_remote)
-    {
-        $id_shop_remote = (int)$id_shop_remote;
-        if (!$id_shop_remote) {
-            return 0;
-        }
-        
-        $total = $this->getShopSyncCount($id_shop_remote);
-        
-        if ($total == 0) {
-            return 0;
-        }
-        
-        $success = (int)Db::getInstance()->getValue('
-            SELECT COUNT(*) FROM `'._DB_PREFIX_.'stockpricesync_log` 
-            WHERE id_shop_remote = '.$id_shop_remote.' AND status = 1
-        ');
-        
-        return round(($success / $total) * 100);
-    }
-    
-    /**
-     * Get last sync for a shop
-     */
-    private function getLastShopSync($id_shop_remote)
-    {
-        // Verificar que id_shop_remote es un entero positivo
-        $id_shop_remote = (int)$id_shop_remote;
-        if ($id_shop_remote <= 0) {
-            return null;
-        }
-        
-        // Usar una consulta SQL simple sin LIMIT
-        $sql = "SELECT date_add FROM `"._DB_PREFIX_."stockpricesync_log` 
-                WHERE id_shop_remote = {$id_shop_remote} 
-                ORDER BY date_add DESC";
-        
-        // Ejecutar la consulta y obtener el primer resultado
-        $result = Db::getInstance()->executeS($sql);
-        
-        if (!empty($result) && isset($result[0]['date_add'])) {
-            return $result[0]['date_add'];
-        }
-        
-        return null;
-    }
-    
-    /**
-     * Log sync action
-     */
-    public function logSync($id_shop_remote, $sync_type, $product_reference, $combination_reference = null, 
-                        $quantity_old = null, $quantity_new = null, $price_old = null, $price_new = null, 
-                        $status = 1, $message = '', $log_level = 1)
-    {
-        return Db::getInstance()->insert('stockpricesync_log', [
-            'id_shop_remote' => $id_shop_remote ? (int)$id_shop_remote : null,
-            'sync_type' => pSQL($sync_type),
-            'product_reference' => $product_reference ? pSQL($product_reference) : null,
-            'combination_reference' => $combination_reference ? pSQL($combination_reference) : null,
-            'quantity_old' => $quantity_old !== null ? (int)$quantity_old : null,
-            'quantity_new' => $quantity_new !== null ? (int)$quantity_new : null,
-            'price_old' => $price_old !== null ? (float)$price_old : null,
-            'price_new' => $price_new !== null ? (float)$price_new : null,
-            'status' => (int)$status,
-            'message' => pSQL($message),
-            'log_level' => (int)$log_level,
-            'date_add' => date('Y-m-d H:i:s')
-        ]);
-    }
-    
-    /**
-     * Hook for stock updates
-     */
     public function hookActionUpdateQuantity($params)
     {
-        // Only for main shop
-        if (Configuration::get('STOCKPRICESYNC_SHOP_TYPE') != 'MAIN' || 
-            !Configuration::get('STOCKPRICESYNC_SYNC_STOCK') || 
-            !Configuration::get('STOCKPRICESYNC_REAL_TIME_SYNC')) {
-            return;
-        }
-        
-        // Get product information
-        $id_product = isset($params['id_product']) ? (int)$params['id_product'] : 0;
-        $id_product_attribute = isset($params['id_product_attribute']) ? (int)$params['id_product_attribute'] : 0;
-        
-        if (!$id_product) {
-            return;
-        }
-        
-        // Get product reference
-        $product = new Product($id_product);
-        if (!Validate::isLoadedObject($product) || empty($product->reference)) {
-            return; // Skip products without reference
-        }
-        
-        // Get combination reference if needed
-        $combination_reference = null;
-        if ($id_product_attribute > 0) {
-            $combination = new Combination($id_product_attribute);
-            if (Validate::isLoadedObject($combination) && !empty($combination->reference)) {
-                $combination_reference = $combination->reference;
-            }
-        }
-        
-        // Get new quantity
-        $quantity = StockAvailable::getQuantityAvailableByProduct($id_product, $id_product_attribute);
-        
-        // Process stock update
-        require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
-        $sender = new StockPriceSenderService();
-        $sender->processStockUpdate($product->reference, $combination_reference, $quantity);
-    }
-    
-    /**
-     * Hook for price updates
-     */
-    public function hookActionProductPriceUpdateAfter($params)
-    {
-        // Only for main shop
-        if (Configuration::get('STOCKPRICESYNC_SHOP_TYPE') != 'MAIN' || 
-            !Configuration::get('STOCKPRICESYNC_SYNC_PRICE') || 
-            !Configuration::get('STOCKPRICESYNC_REAL_TIME_SYNC')) {
-            return;
-        }
-        
-        // Get product information
-        if (!isset($params['id_product']) || !(int)$params['id_product']) {
-            return;
-        }
-        
-        $id_product = (int)$params['id_product'];
-        
-        // Get product reference
-        $product = new Product($id_product);
-        if (!Validate::isLoadedObject($product) || empty($product->reference)) {
-            return; // Skip products without reference
-        }
-        
-        // Process price update for the product and all its combinations
-        require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
-        $sender = new StockPriceSenderService();
-        $sender->processPriceUpdate($product);
-    }
-    
-    /**
-     * Hook for specific price updates
-     */
-    public function hookActionObjectSpecificPriceUpdateAfter($params)
-    {
-        // Only for main shop
-        if (Configuration::get('STOCKPRICESYNC_SHOP_TYPE') != 'MAIN' || 
-            !Configuration::get('STOCKPRICESYNC_SYNC_PRICE') || 
-            !Configuration::get('STOCKPRICESYNC_REAL_TIME_SYNC')) {
-            return;
-        }
-        
-        // Get the specific price object
-        if (!isset($params['object']) || !($params['object'] instanceof SpecificPrice)) {
-            return;
-        }
-        
-        $specificPrice = $params['object'];
-        $id_product = (int)$specificPrice->id_product;
-        
-        // Get product reference
-        $product = new Product($id_product);
-        if (!Validate::isLoadedObject($product) || empty($product->reference)) {
-            return; // Skip products without reference
-        }
-        
-        // Process price update
-        require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
-        $sender = new StockPriceSenderService();
-        $sender->processPriceUpdate($product, (int)$specificPrice->id_product_attribute);
-    }
-    
-    /**
-     * Hook for product object updates
-     */
-    public function hookActionObjectProductUpdateAfter($params)
-    {
-        // Only for main shop
-        if (Configuration::get('STOCKPRICESYNC_SHOP_TYPE') != 'MAIN' || 
-            !Configuration::get('STOCKPRICESYNC_REAL_TIME_SYNC')) {
-            return;
-        }
-        
-        // Get the product object
-        if (!isset($params['object']) || !($params['object'] instanceof Product)) {
-            return;
-        }
-        
-        $product = $params['object'];
-        
-        // Skip products without reference
-        if (empty($product->reference)) {
-            return;
-        }
-        
-        // Process stock update if enabled
-        if (Configuration::get('STOCKPRICESYNC_SYNC_STOCK')) {
-            $id_product = (int)$product->id;
-            $quantity = StockAvailable::getQuantityAvailableByProduct($id_product, 0);
-            
-            require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
-            $sender = new StockPriceSenderService();
-            $sender->processStockUpdate($product->reference, null, $quantity);
-        }
-        
-        // Process price update if enabled
-        if (Configuration::get('STOCKPRICESYNC_SYNC_PRICE')) {
-            require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
-            $sender = new StockPriceSenderService();
-            $sender->processPriceUpdate($product);
+        if ($this->isMain() && !empty($params['id_product'])) {
+            SpsQueue::enqueueForShops((int)$params['id_product'], 'stock');
         }
     }
-    
-    /**
-     * Hook for StockAvailable updates
-     */
+
     public function hookActionObjectStockAvailableUpdateAfter($params)
     {
-        // Only for main shop
-        if (Configuration::get('STOCKPRICESYNC_SHOP_TYPE') != 'MAIN' || 
-            !Configuration::get('STOCKPRICESYNC_SYNC_STOCK') || 
-            !Configuration::get('STOCKPRICESYNC_REAL_TIME_SYNC')) {
-            return;
+        if ($this->isMain() && isset($params['object']) && $params['object'] instanceof StockAvailable) {
+            SpsQueue::enqueueForShops((int)$params['object']->id_product, 'stock');
         }
-        
-        // Get the StockAvailable object
-        if (!isset($params['object']) || !($params['object'] instanceof StockAvailable)) {
-            return;
-        }
-        
-        $stock = $params['object'];
-        $id_product = (int)$stock->id_product;
-        $id_product_attribute = (int)$stock->id_product_attribute;
-        
-        // Get product reference
-        $product = new Product($id_product);
-        if (!Validate::isLoadedObject($product) || empty($product->reference)) {
-            return; // Skip products without reference
-        }
-        
-        // Get combination reference if needed
-        $combination_reference = null;
-        if ($id_product_attribute > 0) {
-            $combination = new Combination($id_product_attribute);
-            if (Validate::isLoadedObject($combination) && !empty($combination->reference)) {
-                $combination_reference = $combination->reference;
-            }
-        }
-        
-        // Process stock update
-        require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
-        $sender = new StockPriceSenderService();
-        $sender->processStockUpdate($product->reference, $combination_reference, (int)$stock->quantity);
     }
-    
-    /**
-     * Hook for back-office header
-     */
+
+    public function hookActionObjectProductUpdateAfter($params)
+    {
+        if ($this->isMain() && isset($params['object']) && $params['object'] instanceof Product) {
+            SpsQueue::enqueueForShops((int)$params['object']->id, 'both');
+        }
+    }
+
+    public function hookActionObjectCombinationUpdateAfter($params)
+    {
+        if ($this->isMain() && isset($params['object']) && $params['object'] instanceof Combination) {
+            SpsQueue::enqueueForShops((int)$params['object']->id_product, 'both');
+        }
+    }
+
+    public function hookActionObjectSpecificPriceAddAfter($params)
+    {
+        $this->specificChanged($params);
+    }
+
+    public function hookActionObjectSpecificPriceUpdateAfter($params)
+    {
+        $this->specificChanged($params);
+    }
+
+    public function hookActionObjectSpecificPriceDeleteAfter($params)
+    {
+        $this->specificChanged($params);
+    }
+
+    private function specificChanged($params)
+    {
+        if ($this->isMain() && isset($params['object']) && $params['object'] instanceof SpecificPrice && (int)$params['object']->id_product) {
+            SpsQueue::enqueueForShops((int)$params['object']->id_product, 'price');
+        }
+    }
+
+    /** Hooks de la 1.x: quedan vacíos hasta que syncHooks() los quite (subidas por FTP sin pasar por el upgrade) */
+    public function hookActionProductUpdate($params)
+    {
+    }
+
+    public function hookActionProductPriceUpdateAfter($params)
+    {
+    }
+
+    /** Aviso periódico al servidor de actualizaciones (solo en el back-office) */
+    public function hookActionAdminControllerSetMedia($params)
+    {
+        $this->getUpdater()->maybePing();
+    }
+
+    /** PS 8.1+: la versión nueva aparece en Gestor de módulos > Actualizaciones */
+    public function hookActionListModules($params)
+    {
+        return $this->getUpdater()->getNativeModuleList();
+    }
+
     public function hookDisplayBackOfficeHeader()
     {
-        // Add notification if the module is not configured
-        if (empty(Configuration::get('STOCKPRICESYNC_SHOP_TYPE'))) {
-            $this->context->controller->warnings[] = $this->l('Stock & Price Synchronizer module is not configured yet. Please configure it for proper operation.');
+        if (Configuration::get('STOCKPRICESYNC_SHOP_TYPE') === '' && Tools::getValue('configure') !== $this->name
+            && isset($this->context->controller) && $this->context->controller instanceof AdminModulesController) {
+            $this->context->controller->warnings[] = $this->l('El sincronizador de stock y precios está instalado pero sin configurar.');
+        }
+        return '';
+    }
+
+    // =====================================================================
+    // CONFIGURACIÓN
+    // =====================================================================
+
+    public static function fmtDate($date, $withTime = true)
+    {
+        if (!$date || strpos($date, '0000-00-00') === 0) {
+            return '—';
+        }
+        $ts = strtotime($date);
+        return $ts ? date($withTime ? 'd/m/Y H:i' : 'd/m/Y', $ts) : $date;
+    }
+
+    private function baseUrl()
+    {
+        return $this->context->link->getAdminLink('AdminModules') . '&configure=' . $this->name;
+    }
+
+    private function role()
+    {
+        $r = (string)Configuration::get('STOCKPRICESYNC_SHOP_TYPE');
+        return in_array($r, array('MAIN', 'CHILD')) ? $r : '';
+    }
+
+    private function msg($type, $text)
+    {
+        $this->msgs[$type][] = $text;
+    }
+
+    private function redirect($section, $extra = '', $ok = '')
+    {
+        Tools::redirectAdmin($this->baseUrl() . '&sps_section=' . $section . $extra . ($ok !== '' ? '&sps_ok=' . urlencode($ok) : ''));
+        return null;
+    }
+
+    private function tpl($name, array $vars = array())
+    {
+        $this->context->smarty->assign(array_merge(array(
+            'sps_base'    => $this->baseUrl(),
+            'sps_role'    => $this->role(),
+            'sps_version' => self::MODULE_VERSION,
+            'sps_section' => (string)Tools::getValue('sps_section', 'panel'),
+            'sps_tpl_dir' => dirname(__FILE__) . '/views/templates/admin/',
+        ), $vars));
+        return $this->context->smarty->fetch(dirname(__FILE__) . '/views/templates/admin/' . $name);
+    }
+
+    public function getContent()
+    {
+        SpsSchema::repair();
+        $this->syncHooks();
+
+        if (Tools::getValue('sps_ajax')) {
+            $this->ajax((string)Tools::getValue('sps_ajax'));
+        }
+        $this->context->controller->addJS($this->_path . 'views/js/admin.js?v=' . self::MODULE_VERSION);
+
+        $updater = $this->getUpdater();
+        $output = $updater->processRequest();
+
+        $role = $this->role();
+        if ($role === '') {
+            $html = $this->pageRole();
+            return $html === null ? '' : $this->withUpdater($updater, $output, $this->renderMessages() . $html);
+        }
+        $section = (string)Tools::getValue('sps_section', 'panel');
+        $html = '';
+        if ($role === 'MAIN') {
+            switch ($section) {
+                case 'shops':
+                    $html = $this->pageShops();
+                    break;
+                case 'logs':
+                    $html = $this->pageLogs();
+                    break;
+                case 'settings':
+                    $html = $this->pageSettings();
+                    break;
+                default:
+                    $section = 'panel';
+                    $html = $this->pageMainPanel();
+            }
+        } else {
+            switch ($section) {
+                case 'price':
+                    $html = $this->pageChildPrice();
+                    break;
+                case 'logs':
+                    $html = $this->pageLogs();
+                    break;
+                case 'settings':
+                    $html = $this->pageSettings();
+                    break;
+                default:
+                    $section = 'panel';
+                    $html = $this->pageChildPanel();
+            }
+        }
+        if ($html === null) {
+            return '';
+        }
+        return $this->withUpdater($updater, $output, $this->renderNav($section) . $this->renderMessages() . $html);
+    }
+
+    /** Panel de actualizaciones: arriba si hay versión nueva, abajo si no */
+    private function withUpdater($updater, $output, $html)
+    {
+        $info = $updater->getInfo();
+        $panel = $updater->renderPanel();
+        return !empty($info['update_available']) ? $output . $panel . $html : $output . $html . $panel;
+    }
+
+    private function renderNav($current)
+    {
+        $tabs = $this->role() === 'MAIN'
+            ? array('panel' => 'Panel', 'shops' => 'Tiendas hijas', 'logs' => 'Registros', 'settings' => 'Ajustes')
+            : array('panel' => 'Conexión', 'price' => 'Regla de precio', 'logs' => 'Registros', 'settings' => 'Ajustes');
+        return $this->tpl('nav.tpl', array('sps_tabs' => $tabs, 'sps_current' => $current));
+    }
+
+    private function renderMessages()
+    {
+        if (($ok = Tools::getValue('sps_ok'))) {
+            $this->msgs['ok'][] = Tools::safeOutput($ok);
+        }
+        $html = '';
+        foreach ($this->msgs['ok'] as $m) {
+            $html .= $this->displayConfirmation($m);
+        }
+        foreach ($this->msgs['warning'] as $m) {
+            $html .= '<div class="alert alert-warning">' . $m . '</div>';
+        }
+        foreach ($this->msgs['error'] as $m) {
+            $html .= $this->displayError($m);
+        }
+        return $html;
+    }
+
+    private function helper($section, $submit, array $values, $extra = '')
+    {
+        $h = new HelperForm();
+        $h->module = $this;
+        $h->name_controller = $this->name;
+        $h->token = Tools::getAdminTokenLite('AdminModules');
+        $h->currentIndex = $this->context->link->getAdminLink('AdminModules', false) . '&configure=' . $this->name
+            . '&tab_module=' . $this->tab . '&module_name=' . $this->name . '&sps_section=' . $section . $extra;
+        $h->default_form_language = (int)Configuration::get('PS_LANG_DEFAULT');
+        $h->allow_employee_form_lang = (int)Configuration::get('PS_BO_ALLOW_EMPLOYEE_FORM_LANG');
+        $h->show_toolbar = false;
+        $h->submit_action = $submit;
+        $h->fields_value = $values;
+        $h->tpl_vars = array('fields_value' => $values, 'languages' => $this->context->controller->getLanguages(), 'id_language' => $this->context->language->id);
+        return $h;
+    }
+
+    private function sw($name, $label, $desc = '')
+    {
+        return array('type' => 'switch', 'label' => $label, 'name' => $name, 'is_bool' => true, 'desc' => $desc, 'values' => array(
+            array('id' => $name . '_on', 'value' => 1, 'label' => 'Sí'),
+            array('id' => $name . '_off', 'value' => 0, 'label' => 'No'),
+        ));
+    }
+
+    private function roundingOptions()
+    {
+        $q = array();
+        foreach (SpsPriceRule::roundings() as $k => $v) {
+            $q[] = array('id' => $k, 'name' => $v);
+        }
+        return array('query' => $q, 'id' => 'id', 'name' => 'name');
+    }
+
+    // =====================================================================
+    // AJAX
+    // =====================================================================
+
+    private function ajax($action)
+    {
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+        header('Content-Type: application/json; charset=utf-8');
+        $out = array('success' => false, 'error' => 'Acción desconocida');
+        try {
+            switch ($action) {
+                case 'runQueue':
+                    @set_time_limit(90);
+                    $stats = SpsQueue::process(20);
+                    $q = SpsQueue::stats();
+                    $out = array('success' => true, 'stats' => $stats, 'pending' => $q['pending'], 'failed' => $q['failed']);
+                    break;
+                case 'enqueueAll':
+                    $type = in_array(Tools::getValue('type'), array('stock', 'price', 'both')) ? Tools::getValue('type') : 'both';
+                    $id = (int)Tools::getValue('id_shop_remote');
+                    $n = 0;
+                    foreach (SPSRemoteShop::getActiveShops() as $s) {
+                        if (!$id || (int)$s['id_shop_remote'] === $id) {
+                            $n += SpsQueue::enqueueAll((int)$s['id_shop_remote'], $type);
+                        }
+                    }
+                    $out = array('success' => true, 'pending' => SpsQueue::stats()['pending'], 'queued' => $n);
+                    break;
+                case 'testShop':
+                    $out = $this->testShop((int)Tools::getValue('id_shop_remote'));
+                    break;
+                case 'testMain':
+                    $out = $this->testMain();
+                    break;
+            }
+        } catch (Exception $e) {
+            $out = array('success' => false, 'error' => $e->getMessage());
+        }
+        die(json_encode($out));
+    }
+
+    private function testShop($id)
+    {
+        $shop = SPSRemoteShop::getRow($id);
+        if (!$shop) {
+            return array('success' => false, 'error' => 'Tienda no encontrada.');
+        }
+        $v = SpsQueue::remoteVersion($shop, true);
+        if ($v['error']) {
+            SPSRemoteShop::touch($id, $v['error']);
+            return array('success' => false, 'error' => $v['error']);
+        }
+        $api = new SpsApi($shop['url'], $shop['api_key']);
+        if ($v['version'] === '2') {
+            $r = $api->signedPost('receive', array('from' => Configuration::get('PS_SHOP_NAME'), 'items' => array()), 20);
+            if (!$r['success']) {
+                return array('success' => false, 'error' => $r['error']);
+            }
+            $info = isset($v['info']) ? $v['info'] : array();
+            return array('success' => true, 'message' => 'Conexión correcta con la versión ' . (isset($info['version']) ? $info['version'] : '2')
+                . (isset($info['ps']) ? ' (PrestaShop ' . $info['ps'] . ', PHP ' . $info['php'] . ')' : '') . '. Clave y firma correctas.');
+        }
+        $r = $api->legacyPost('test.php', array('shop_url' => ''), 20);
+        if (!$r['success']) {
+            return array('success' => false, 'error' => 'Hija con la versión 1.x: ' . $r['error']);
+        }
+        return array('success' => true, 'message' => 'Conexión correcta, pero la hija tiene la versión 1.x: funciona como antes; actualízala para precios especiales, regla de la hija y redondeo.');
+    }
+
+    private function testMain()
+    {
+        $url = Configuration::get('STOCKPRICESYNC_MAIN_SHOP_URL');
+        $key = Configuration::get('STOCKPRICESYNC_API_KEY');
+        if (!$url || !$key) {
+            return array('success' => false, 'error' => 'Falta la dirección de la principal o la clave.');
+        }
+        $api = new SpsApi($url, $key);
+        $r = $api->signedPost('hello', array('shop_url' => $this->context->shop->getBaseURL(true)), 20);
+        if (!$r['success']) {
+            if ((int)$r['http_code'] === 404) {
+                $l = $api->legacyPost('test.php', array('shop_url' => $this->context->shop->getBaseURL(true)), 20);
+                if ($l['success']) {
+                    Configuration::updateValue('STOCKPRICESYNC_MAIN_VERSION', '1');
+                    return array('success' => true, 'message' => 'Conexión correcta, pero la principal tiene la versión 1.x: actualízala para usar la regla de precio de esta tienda y los precios especiales.');
+                }
+            }
+            return array('success' => false, 'error' => $r['error']);
+        }
+        $this->storeMainInfo($r['data']);
+        return array('success' => true, 'message' => 'Conexión correcta con ' . $r['data']['main_name'] . '. Esta tienda está dada de alta como «' . $r['data']['shop_name'] . '». '
+            . 'Recibe: ' . implode(', ', array_filter(array(
+                $r['data']['sync_stock'] ? 'stock' : '', $r['data']['sync_price'] ? 'precios' : '', $r['data']['sync_specific'] ? 'precios especiales' : '',
+            ))) . '. Regla de precio: ' . ($r['data']['price_rule']['owner'] === 'master'
+                ? 'la pone la principal (' . SpsPriceRule::describe(SpsPriceRule::resolve($r['data']['price_rule'])) . ').'
+                : 'la pones tú en «Regla de precio».'));
+    }
+
+    private function storeMainInfo(array $d)
+    {
+        Configuration::updateValue('STOCKPRICESYNC_MAIN_VERSION', '2');
+        Configuration::updateValue('STOCKPRICESYNC_MAIN_NAME', isset($d['main_name']) ? $d['main_name'] : '');
+        if (isset($d['price_rule']['owner'])) {
+            Configuration::updateValue('STOCKPRICESYNC_PRICE_OWNER', $d['price_rule']['owner'] === 'master' ? 'master' : 'slave');
+            Configuration::updateValue('STOCKPRICESYNC_MASTER_RULE', json_encode($d['price_rule']));
         }
     }
-    
-    /**
-     * Hook for admin controller media
-     */
-    public function hookActionAdminControllerSetMedia()
+
+    // =====================================================================
+    // ELEGIR PAPEL
+    // =====================================================================
+
+    private function pageRole()
     {
-        // Add JavaScript for the module
-        $this->context->controller->addJS($this->_path . 'views/js/admin.js');
-        $this->context->controller->addCSS($this->_path . 'views/css/admin.css');
+        if (Tools::isSubmit('submitSpsRole')) {
+            $r = Tools::getValue('STOCKPRICESYNC_SHOP_TYPE');
+            if (in_array($r, array('MAIN', 'CHILD'))) {
+                Configuration::updateValue('STOCKPRICESYNC_SHOP_TYPE', $r);
+                return $this->redirect($r === 'MAIN' ? 'shops' : 'panel', '', $r === 'MAIN' ? 'Tienda configurada como PRINCIPAL. Da de alta sus tiendas hijas.' : 'Tienda configurada como HIJA. Pega la dirección y la clave de la principal.');
+            }
+            $this->msg('error', 'Elige si esta tienda es la principal o una hija.');
+        }
+        $form = array('form' => array(
+            'legend' => array('title' => 'Sincronizador de stock y precios: ¿qué es esta tienda?', 'icon' => 'icon-cogs'),
+            'description' => 'La PRINCIPAL es donde se lleva el stock y los precios; los envía a sus hijas. Las HIJAS los reciben y actualizan sus productos con la misma referencia (o EAN). No crea productos.',
+            'input' => array(array('type' => 'radio', 'label' => 'Esta tienda es', 'name' => 'STOCKPRICESYNC_SHOP_TYPE', 'values' => array(
+                array('id' => 'r_main', 'value' => 'MAIN', 'label' => 'Principal (envía)'),
+                array('id' => 'r_child', 'value' => 'CHILD', 'label' => 'Hija (recibe)'),
+            ))),
+            'submit' => array('title' => 'Continuar'),
+        ));
+        return $this->helper('panel', 'submitSpsRole', array('STOCKPRICESYNC_SHOP_TYPE' => ''))->generateForm(array($form));
     }
-    
-    /**
-     * Export logs to CSV based on filters
-     */
-    private function exportLogsToCSV($filters = [])
+
+    // =====================================================================
+    // PRINCIPAL
+    // =====================================================================
+
+    private function pageMainPanel()
     {
-        // Get logs with filters
-        $logs = $this->getFilteredLogs($filters, 10000, 0);
-        
-        if (empty($logs)) {
+        if (Tools::isSubmit('submitSpsSingle')) {
+            $ref = trim((string)Tools::getValue('sps_reference'));
+            $type = in_array(Tools::getValue('sps_type'), array('stock', 'price', 'both')) ? Tools::getValue('sps_type') : 'both';
+            $found = $ref !== '' ? SpsPayload::findMainProduct($ref) : array('id' => 0, 'error' => 'Escribe una referencia o un EAN.');
+            if (!$found['id']) {
+                $this->msg('error', str_replace('esta tienda', 'esta tienda principal', $found['error']));
+            } else {
+                $n = 0;
+                foreach (SPSRemoteShop::getActiveShops() as $s) {
+                    SpsQueue::enqueue($found['id'], (int)$s['id_shop_remote'], $type);
+                    $n++;
+                }
+                $st = SpsQueue::process(20);
+                $this->msg($st['retry'] || $st['failed'] ? 'warning' : 'ok', 'Producto ' . Tools::safeOutput($ref) . ' enviado a ' . $n . ' tiendas: '
+                    . $st['ok'] . ' bien, ' . $st['warn'] . ' con aviso, ' . ($st['retry'] + $st['failed']) . ' con error. El detalle está en «Registros».');
+            }
+        }
+        $shops = SPSRemoteShop::getAll();
+        $q = SpsQueue::stats();
+        foreach ($shops as &$s) {
+            $s['pending'] = isset($q['by_shop'][(int)$s['id_shop_remote']]) ? $q['by_shop'][(int)$s['id_shop_remote']]['pending'] : 0;
+            $s['failed'] = isset($q['by_shop'][(int)$s['id_shop_remote']]) ? $q['by_shop'][(int)$s['id_shop_remote']]['failed'] : 0;
+            $s['last_sync_fmt'] = self::fmtDate($s['last_sync']);
+        }
+        unset($s);
+        $logs = SyncLog::getFilteredLogs(array(), 10, 0);
+        foreach ($logs as &$l) {
+            $l['date_fmt'] = self::fmtDate($l['date_add']);
+        }
+        unset($l);
+        return $this->tpl('main_panel.tpl', array(
+            'sps_shops'     => $shops,
+            'sps_queue'     => $q,
+            'sps_logs'      => $logs,
+            'sps_immediate' => SpsQueue::canSendAfterResponse(),
+            'sps_realtime'  => (int)Configuration::get('STOCKPRICESYNC_REAL_TIME_SYNC'),
+            'sps_cron_url'  => SpsCron::url(),
+            'sps_last_cron' => self::fmtDate(Configuration::get('STOCKPRICESYNC_LAST_CRON')),
+            'sps_cron_late' => !Configuration::get('STOCKPRICESYNC_LAST_CRON') || strtotime(Configuration::get('STOCKPRICESYNC_LAST_CRON')) < time() - 1800,
+        ));
+    }
+
+    private function pageShops()
+    {
+        $action = (string)Tools::getValue('sps_action');
+        $id = (int)Tools::getValue('id_shop_remote');
+
+        if (Tools::isSubmit('submitSpsShop')) {
+            $r = $this->saveShop($id);
+            if ($r !== false) {
+                return $r;
+            }
+            $action = 'edit';
+        }
+        if ($action === 'delete' && $id) {
+            $shop = new SPSRemoteShop($id);
+            if (Validate::isLoadedObject($shop)) {
+                $name = $shop->name;
+                $shop->delete();
+                Db::getInstance()->delete('stockpricesync_queue', 'id_shop_remote = ' . $id);
+                return $this->redirect('shops', '', 'Tienda «' . $name . '» borrada (y su cola).');
+            }
+        }
+        if ($action === 'newkey' && $id) {
+            $shop = new SPSRemoteShop($id);
+            if (Validate::isLoadedObject($shop)) {
+                $shop->api_key = SpsApi::randomKey();
+                $shop->update();
+                return $this->redirect('shops', '&sps_action=edit&id_shop_remote=' . $id, 'Clave nueva generada. Cópiala y pégala en la hija: hasta entonces no recibirá nada.');
+            }
+        }
+        if ($action === 'edit' || $action === 'add') {
+            return $this->renderShopForm($id);
+        }
+
+        $shops = SPSRemoteShop::getAll();
+        $q = SpsQueue::stats();
+        foreach ($shops as &$s) {
+            $s['pending'] = isset($q['by_shop'][(int)$s['id_shop_remote']]) ? $q['by_shop'][(int)$s['id_shop_remote']]['pending'] : 0;
+            $s['failed'] = isset($q['by_shop'][(int)$s['id_shop_remote']]) ? $q['by_shop'][(int)$s['id_shop_remote']]['failed'] : 0;
+            $s['last_sync_fmt'] = self::fmtDate($s['last_sync']);
+            $s['rule_text'] = SpsPriceRule::owner($s) === 'master' ? 'Principal: ' . SpsPriceRule::describe(SpsPriceRule::fromShop($s)) : 'La pone la hija';
+        }
+        unset($s);
+        return $this->tpl('shops.tpl', array('sps_shops' => $shops));
+    }
+
+    private function renderShopForm($id)
+    {
+        $shop = $id ? SPSRemoteShop::getRow($id) : false;
+        $isNew = !$shop;
+        $values = $shop ? $shop : array(
+            'id_shop_remote' => 0, 'name' => '', 'url' => '', 'api_key' => SpsApi::randomKey(), 'active' => 1, 'sync_stock' => 1, 'sync_price' => 1,
+            'sync_specific' => 0, 'price_owner' => 'slave', 'rule_percent' => 0, 'rule_fixed' => 0, 'rule_rounding' => '',
+        );
+        if (Tools::isSubmit('submitSpsShop')) {
+            foreach (array_keys($values) as $k) {
+                if (Tools::getIsset($k)) {
+                    $values[$k] = Tools::getValue($k);
+                }
+            }
+        }
+        $values['rule_percent'] = (float)$values['rule_percent'];
+        $values['rule_fixed'] = (float)$values['rule_fixed'];
+
+        $form = array('form' => array(
+            'legend' => array('title' => $isNew ? 'Nueva tienda hija' : 'Tienda hija: ' . $shop['name'], 'icon' => 'icon-sitemap'),
+            'input' => array(
+                array('type' => 'hidden', 'name' => 'id_shop_remote'),
+                array('type' => 'text', 'label' => 'Nombre', 'name' => 'name', 'required' => true, 'col' => 4),
+                array('type' => 'text', 'label' => 'Dirección de la tienda hija', 'name' => 'url', 'required' => true, 'col' => 6,
+                    'desc' => 'Tal cual se abre la tienda: https://, con o sin www y con la subcarpeta si la tiene. Ej.: https://www.tiendahija.com'),
+                array('type' => 'text', 'label' => 'Clave', 'name' => 'api_key', 'required' => true, 'col' => 6,
+                    'desc' => 'Pégala en la hija (Conexión → Clave). Es la misma de siempre: al actualizar no hay que cambiar nada.'),
+                $this->sw('active', 'Activa', 'Desactivada no recibe nada ni puede pedir datos.'),
+                $this->sw('sync_stock', 'Enviar stock'),
+                $this->sw('sync_price', 'Enviar precios', 'Precio base sin IVA e impacto de cada combinación.'),
+                $this->sw('sync_specific', 'Enviar precios especiales', 'Descuentos y precios especiales del catálogo (no los de un cliente concreto ni las reglas de catálogo). Si se quitan aquí, se quitan en la hija; los creados en la hija no se tocan.'),
+                array('type' => 'radio', 'label' => '¿Quién pone la regla de precio?', 'name' => 'price_owner', 'values' => array(
+                    array('id' => 'po_slave', 'value' => 'slave', 'label' => 'La tienda hija (su dueño pone su incremento en su panel). Lo de abajo no se aplica.'),
+                    array('id' => 'po_master', 'value' => 'master', 'label' => 'Esta tienda principal: se aplica la regla de abajo y la de la hija queda bloqueada.'),
+                ), 'desc' => 'Solo se aplica una regla, nunca las dos.'),
+                array('type' => 'text', 'label' => 'Incremento en %', 'name' => 'rule_percent', 'suffix' => '%', 'col' => 2, 'desc' => 'Negativo para bajar (−10). Se aplica al precio y a las combinaciones.'),
+                array('type' => 'text', 'label' => 'Importe fijo sin IVA', 'name' => 'rule_fixed', 'suffix' => '€', 'col' => 2, 'desc' => 'Se suma a cada producto (negativo para restar).'),
+                array('type' => 'select', 'label' => 'Redondeo del precio final con IVA', 'name' => 'rule_rounding', 'options' => $this->roundingOptions(),
+                    'desc' => 'Siempre hacia arriba, con el IVA de cada producto en la hija.'),
+            ),
+            'buttons' => array(array('href' => $this->baseUrl() . '&sps_section=shops', 'title' => 'Volver', 'icon' => 'process-icon-back')),
+            'submit' => array('title' => 'Guardar'),
+        ));
+        return $this->helper('shops', 'submitSpsShop', $values, $id ? '&id_shop_remote=' . $id : '')->generateForm(array($form))
+            . $this->tpl('rule_help.tpl', array('sps_rate' => SpsPriceRule::exampleRate(), 'sps_shop' => $shop, 'sps_is_new' => $isNew));
+    }
+
+    /** @return null si redirige, false si hay errores */
+    private function saveShop($id)
+    {
+        $name = trim((string)Tools::getValue('name'));
+        $url = SpsApi::normalizeUrl(Tools::getValue('url'));
+        $key = trim((string)Tools::getValue('api_key'));
+        if ($name === '') {
+            $this->msg('error', 'Falta el nombre de la tienda.');
+        }
+        if (!preg_match('#^https?://[^/\s]+#i', $url) || !Validate::isUrl($url)) {
+            $this->msg('error', 'La dirección no es válida: tiene que empezar por https:// (o http://).');
+        }
+        if (Tools::strlen($key) < 16) {
+            $this->msg('error', 'La clave es demasiado corta (mínimo 16 caracteres).');
+        }
+        foreach (SPSRemoteShop::getAll() as $o) {
+            if ((int)$o['id_shop_remote'] !== $id && $o['api_key'] === $key) {
+                $this->msg('error', 'Esa clave ya la usa la tienda «' . Tools::safeOutput($o['name']) . '»: cada hija necesita la suya.');
+            }
+        }
+        if ($this->msgs['error']) {
             return false;
         }
-        
-        // Prepare CSV headers
-        $headers = [
-            $this->l('ID'), 
-            $this->l('Date'), 
-            $this->l('Shop'), 
-            $this->l('Type'), 
-            $this->l('Product Reference'), 
-            $this->l('Combination Reference'),
-            $this->l('Old Quantity'),
-            $this->l('New Quantity'),
-            $this->l('Old Price'),
-            $this->l('New Price'),
-            $this->l('Status'),
-            $this->l('Log Level'),
-            $this->l('Message')
-        ];
-        
-        // Create CSV content
-        $content = implode(';', $headers) . "\n";
-        
-        foreach ($logs as $log) {
-            // Format shop name
-            $shop_name = isset($log['shop_name']) ? $log['shop_name'] : '';
-            if (empty($shop_name) && isset($log['id_shop_remote'])) {
-                $shop_name = $this->l('Shop ID:') . ' ' . $log['id_shop_remote'];
-            } elseif (empty($shop_name) && !isset($log['id_shop_remote'])) {
-                $shop_name = $this->l('This shop');
-            }
-            
-            // Format status
-            $status = (int)$log['status'] ? $this->l('Success') : $this->l('Error');
-            
-            // Format log level
-            $log_level = '';
-            if (isset($log['log_level'])) {
-                switch ((int)$log['log_level']) {
-                    case 1:
-                        $log_level = $this->l('Info');
-                        break;
-                    case 2:
-                        $log_level = $this->l('Warning');
-                        break;
-                    case 3:
-                        $log_level = $this->l('Error');
-                        break;
-                    default:
-                        $log_level = $log['log_level'];
-                }
-            } else {
-                $log_level = $this->l('Info');
-            }
-            
-            // Row data
-            $row = [
-                $log['id_log'],
-                $log['date_add'],
-                $shop_name,
-                $log['sync_type'],
-                isset($log['product_reference']) ? $log['product_reference'] : '',
-                isset($log['combination_reference']) ? $log['combination_reference'] : '',
-                isset($log['quantity_old']) ? $log['quantity_old'] : '',
-                isset($log['quantity_new']) ? $log['quantity_new'] : '',
-                isset($log['price_old']) ? number_format($log['price_old'], 6, '.', '') : '',
-                isset($log['price_new']) ? number_format($log['price_new'], 6, '.', '') : '',
-                $status,
-                $log_level,
-                isset($log['message']) ? $log['message'] : ''
-            ];
-            
-            // Add CSV row - escape fields and ensure proper encoding
-            $csvRow = [];
-            foreach ($row as $field) {
-                $csvRow[] = '"' . str_replace('"', '""', $field) . '"';
-            }
-            
-            $content .= implode(';', $csvRow) . "\n";
+        $shop = new SPSRemoteShop($id ?: null);
+        $before = $id ? SPSRemoteShop::getRow($id) : false;
+        $rule = SpsPriceRule::make(str_replace(',', '.', Tools::getValue('rule_percent')), str_replace(',', '.', Tools::getValue('rule_fixed')), Tools::getValue('rule_rounding'));
+        $shop->name = $name;
+        $shop->url = $url;
+        $shop->api_key = $key;
+        $shop->active = (int)Tools::getValue('active');
+        $shop->sync_stock = (int)Tools::getValue('sync_stock');
+        $shop->sync_price = (int)Tools::getValue('sync_price');
+        $shop->sync_specific = (int)Tools::getValue('sync_specific');
+        $shop->price_owner = Tools::getValue('price_owner') === 'master' ? 'master' : 'slave';
+        $shop->rule_percent = $rule['percent'];
+        $shop->rule_fixed = $rule['fixed'];
+        $shop->rule_rounding = $rule['rounding'];
+        $shop->price_percentage = 0;
+        if (!$id) {
+            $shop->date_add = date('Y-m-d H:i:s');
         }
-        
-        // Generate filename
-        $filename = 'stockpricesync_logs_' . date('Y-m-d_His') . '.csv';
-        
-        // Headers for download
+        $shop->date_upd = date('Y-m-d H:i:s');
+        if ($before && ($before['url'] !== $url || $before['api_key'] !== $key)) {
+            $shop->remote_version = '';
+        }
+        try {
+            $saved = $id ? $shop->update() : $shop->add();
+        } catch (Exception $e) {
+            $saved = false;
+            $this->msg('error', 'No se ha podido guardar: ' . $e->getMessage());
+            return false;
+        }
+        if (!$saved) {
+            $this->msg('error', 'No se ha podido guardar la tienda (revisa los datos).');
+            return false;
+        }
+        $msg = 'Tienda «' . $name . '» guardada.';
+        if (!$before) {
+            $msg .= ' Ahora pega la clave en la hija y pulsa «Probar»; después «Enviar todo».';
+        } elseif ($shop->active) {
+            $priceChange = (int)$before['sync_specific'] !== (int)$shop->sync_specific
+                || $before['price_owner'] !== $shop->price_owner
+                || ((int)$shop->sync_price && !(int)$before['sync_price'])
+                || ($shop->price_owner === 'master' && SpsPriceRule::fromShop($before) != $rule);
+            $stockOn = (int)$shop->sync_stock && !(int)$before['sync_stock'];
+            if ($priceChange || $stockOn) {
+                $type = $priceChange && $stockOn ? 'both' : ($priceChange ? 'price' : 'stock');
+                $n = SpsQueue::enqueueAll((int)$shop->id, $type);
+                $msg .= ' Como ha cambiado ' . ($priceChange ? 'la forma de calcular el precio' : 'el envío de stock') . ', se reenvían ' . $n . ' productos.';
+            }
+        }
+        return $this->redirect('shops', '', $msg);
+    }
+
+    // =====================================================================
+    // HIJA
+    // =====================================================================
+
+    private function pageChildPanel()
+    {
+        if (Tools::isSubmit('submitSpsChild')) {
+            $url = SpsApi::normalizeUrl(Tools::getValue('STOCKPRICESYNC_MAIN_SHOP_URL'));
+            $key = trim((string)Tools::getValue('STOCKPRICESYNC_API_KEY'));
+            $name = trim((string)Tools::getValue('STOCKPRICESYNC_SHOP_NAME'));
+            if (!preg_match('#^https?://[^/\s]+#i', $url)) {
+                $this->msg('error', 'La dirección de la principal no es válida: tiene que empezar por https://.');
+            } elseif ($key === '') {
+                $this->msg('error', 'Falta la clave: cópiala de la principal (Tiendas hijas → esta tienda).');
+            } else {
+                Configuration::updateValue('STOCKPRICESYNC_MAIN_SHOP_URL', $url);
+                Configuration::updateValue('STOCKPRICESYNC_API_KEY', $key);
+                Configuration::updateValue('STOCKPRICESYNC_SHOP_NAME', $name ?: Configuration::get('PS_SHOP_NAME'));
+                $t = $this->testMain();
+                return $this->redirect('panel', '', 'Conexión guardada. ' . ($t['success'] ? $t['message'] : 'Pero la prueba ha fallado: ' . $t['error']));
+            }
+        }
+        if (Tools::isSubmit('submitSpsAsk')) {
+            $type = in_array(Tools::getValue('sps_type'), array('stock', 'price', 'both')) ? Tools::getValue('sps_type') : 'both';
+            $refs = array_values(array_filter(array_map('trim', preg_split('/[\s,;]+/', (string)Tools::getValue('sps_references')))));
+            $r = $this->askMain($type, $refs);
+            $this->msg($r['success'] ? 'ok' : 'error', $r['success'] ? $r['message'] : $r['error']);
+        }
+        $form = array('form' => array(
+            'legend' => array('title' => 'Conexión con la tienda principal', 'icon' => 'icon-link'),
+            'input' => array(
+                array('type' => 'text', 'label' => 'Dirección de la principal', 'name' => 'STOCKPRICESYNC_MAIN_SHOP_URL', 'col' => 6, 'required' => true,
+                    'desc' => 'Ej.: https://www.tiendaprincipal.com (con la subcarpeta si la tiene).'),
+                array('type' => 'text', 'label' => 'Clave', 'name' => 'STOCKPRICESYNC_API_KEY', 'col' => 6, 'required' => true,
+                    'desc' => 'La que aparece en la principal, en Tiendas hijas → esta tienda.'),
+                array('type' => 'text', 'label' => 'Nombre de esta tienda', 'name' => 'STOCKPRICESYNC_SHOP_NAME', 'col' => 4),
+            ),
+            'submit' => array('title' => 'Guardar y probar'),
+        ));
+        $last = Configuration::get('STOCKPRICESYNC_LAST_RECEIVED');
+        $logs = SyncLog::getFilteredLogs(array(), 10, 0);
+        foreach ($logs as &$l) {
+            $l['date_fmt'] = self::fmtDate($l['date_add']);
+        }
+        unset($l);
+        return $this->helper('panel', 'submitSpsChild', array(
+            'STOCKPRICESYNC_MAIN_SHOP_URL' => Configuration::get('STOCKPRICESYNC_MAIN_SHOP_URL'),
+            'STOCKPRICESYNC_API_KEY'       => Configuration::get('STOCKPRICESYNC_API_KEY'),
+            'STOCKPRICESYNC_SHOP_NAME'     => Configuration::get('STOCKPRICESYNC_SHOP_NAME'),
+        ))->generateForm(array($form)) . $this->tpl('child_panel.tpl', array(
+            'sps_configured'   => Configuration::get('STOCKPRICESYNC_MAIN_SHOP_URL') && Configuration::get('STOCKPRICESYNC_API_KEY'),
+            'sps_last'         => self::fmtDate($last),
+            'sps_main_name'    => Configuration::get('STOCKPRICESYNC_MAIN_NAME'),
+            'sps_main_version' => Configuration::get('STOCKPRICESYNC_MAIN_VERSION'),
+            'sps_logs'         => $logs,
+        ));
+    }
+
+    private function askMain($type, array $refs)
+    {
+        $url = Configuration::get('STOCKPRICESYNC_MAIN_SHOP_URL');
+        $key = Configuration::get('STOCKPRICESYNC_API_KEY');
+        if (!$url || !$key) {
+            return array('success' => false, 'error' => 'Primero guarda la dirección y la clave de la principal.');
+        }
+        $api = new SpsApi($url, $key);
+        $r = $api->signedPost('request', array('type' => $type, 'references' => $refs), 60);
+        if (!$r['success']) {
+            if ((int)$r['http_code'] === 404) {
+                return array('success' => false, 'error' => 'La principal tiene la versión 1.x: actualízala para poder pedirle productos desde aquí.');
+            }
+            return array('success' => false, 'error' => 'La principal no ha aceptado la petición: ' . $r['error']);
+        }
+        return array('success' => true, 'message' => 'Pedido a la principal: ' . $r['data']['message']
+            . (!empty($r['data']['immediate']) ? ' Empieza a enviarlos ya; irán llegando en unos minutos.' : ' Los enviará su tarea programada (cron).'));
+    }
+
+    private function pageChildPrice()
+    {
+        $owner = (string)Configuration::get('STOCKPRICESYNC_PRICE_OWNER');
+        if (Tools::getValue('refresh') || $owner === '') {
+            $t = $this->testMain();
+            if (!$t['success']) {
+                $this->msg('warning', 'No se ha podido preguntar a la principal quién pone el precio: ' . Tools::safeOutput($t['error']));
+            }
+            $owner = (string)Configuration::get('STOCKPRICESYNC_PRICE_OWNER');
+        }
+        if (Tools::isSubmit('submitSpsRule')) {
+            if ($owner === 'master') {
+                $this->msg('error', 'No se ha guardado: en esta tienda la regla de precio la pone la principal.');
+            } else {
+                $before = SpsPriceRule::local();
+                $rule = SpsPriceRule::make(str_replace(',', '.', Tools::getValue('STOCKPRICESYNC_RULE_PERCENT')),
+                    str_replace(',', '.', Tools::getValue('STOCKPRICESYNC_RULE_FIXED')), Tools::getValue('STOCKPRICESYNC_RULE_ROUNDING'));
+                Configuration::updateValue('STOCKPRICESYNC_RULE_PERCENT', $rule['percent']);
+                Configuration::updateValue('STOCKPRICESYNC_RULE_FIXED', $rule['fixed']);
+                Configuration::updateValue('STOCKPRICESYNC_RULE_ROUNDING', $rule['rounding']);
+                $msg = 'Regla guardada: ' . SpsPriceRule::describe($rule) . '.';
+                if ($rule != $before) {
+                    $r = $this->askMain('price', array());
+                    $msg .= ' ' . ($r['success'] ? $r['message'] : 'Pero no se ha podido pedir a la principal que reenvíe los precios: ' . $r['error'] . ' Pídelo desde «Conexión».');
+                }
+                return $this->redirect('price', '', $msg);
+            }
+        }
+        $masterRule = json_decode((string)Configuration::get('STOCKPRICESYNC_MASTER_RULE'), true);
+        $rate = SpsPriceRule::exampleRate();
+        $html = $this->tpl('child_price.tpl', array(
+            'sps_owner'       => $owner,
+            'sps_master_text' => is_array($masterRule) ? SpsPriceRule::describe(SpsPriceRule::resolve($masterRule)) : '',
+            'sps_main_v1'     => Configuration::get('STOCKPRICESYNC_MAIN_VERSION') === '1',
+            'sps_rate'        => $rate,
+        ));
+        if ($owner === 'master') {
+            return $html;
+        }
+        $rule = SpsPriceRule::local();
+        $form = array('form' => array(
+            'legend' => array('title' => 'Regla de precio de esta tienda', 'icon' => 'icon-tag'),
+            'input' => array(
+                array('type' => 'text', 'label' => 'Incremento en %', 'name' => 'STOCKPRICESYNC_RULE_PERCENT', 'suffix' => '%', 'col' => 2, 'desc' => 'Negativo para bajar (−10).'),
+                array('type' => 'text', 'label' => 'Importe fijo sin IVA', 'name' => 'STOCKPRICESYNC_RULE_FIXED', 'suffix' => '€', 'col' => 2),
+                array('type' => 'select', 'label' => 'Redondeo del precio final con IVA', 'name' => 'STOCKPRICESYNC_RULE_ROUNDING', 'options' => $this->roundingOptions(),
+                    'desc' => 'Siempre hacia arriba, con el IVA de cada producto de esta tienda.'),
+            ),
+            'submit' => array('title' => 'Guardar y recalcular'),
+        ));
+        return $html . $this->helper('price', 'submitSpsRule', array(
+            'STOCKPRICESYNC_RULE_PERCENT'  => (float)$rule['percent'],
+            'STOCKPRICESYNC_RULE_FIXED'    => (float)$rule['fixed'],
+            'STOCKPRICESYNC_RULE_ROUNDING' => $rule['rounding'],
+        ))->generateForm(array($form)) . $this->tpl('rule_help.tpl', array('sps_rate' => $rate, 'sps_shop' => false, 'sps_is_new' => false));
+    }
+
+    // =====================================================================
+    // REGISTROS
+    // =====================================================================
+
+    private function logFilters()
+    {
+        $f = array();
+        foreach (array('date_from', 'date_to', 'sync_type', 'status', 'shop_id', 'log_level', 'search') as $k) {
+            $v = Tools::getValue('f_' . $k, '');
+            if ($v !== '' && $v !== false) {
+                $f[$k] = (string)$v;
+            }
+        }
+        foreach (array('date_from', 'date_to') as $k) {
+            if (isset($f[$k]) && preg_match('#^(\d{2})/(\d{2})/(\d{4})$#', $f[$k], $m)) {
+                $f[$k] = $m[3] . '-' . $m[2] . '-' . $m[1];
+            }
+        }
+        return $f;
+    }
+
+    private function pageLogs()
+    {
+        $action = (string)Tools::getValue('sps_action');
+        if ($action === 'clear') {
+            Db::getInstance()->execute('TRUNCATE TABLE `' . _DB_PREFIX_ . 'stockpricesync_log`');
+            return $this->redirect('logs', '', 'Registros borrados.');
+        }
+        if ($action === 'retry') {
+            SpsQueue::retryFailed();
+            return $this->redirect('logs', '', 'Los envíos fallidos vuelven a la cola.');
+        }
+        if ($action === 'clear_failed') {
+            SpsQueue::clearFailed();
+            return $this->redirect('logs', '', 'Envíos fallidos quitados de la cola.');
+        }
+        $filters = $this->logFilters();
+        if ($action === 'csv') {
+            $this->exportCsv($filters);
+        }
+        $page = max(1, (int)Tools::getValue('page', 1));
+        $per = 50;
+        $total = SyncLog::countFilteredLogs($filters);
+        $logs = SyncLog::getFilteredLogs($filters, $per, ($page - 1) * $per);
+        foreach ($logs as &$l) {
+            $l['date_fmt'] = self::fmtDate($l['date_add']);
+        }
+        unset($l);
+        $failed = $this->role() === 'MAIN' ? SpsQueue::failed() : array();
+        foreach ($failed as &$f) {
+            $f['date_fmt'] = self::fmtDate($f['date_upd']);
+        }
+        unset($f);
+        $qs = '';
+        foreach ($filters as $k => $v) {
+            $qs .= '&f_' . $k . '=' . urlencode($v);
+        }
+        return $this->tpl('logs.tpl', array(
+            'sps_logs'    => $logs,
+            'sps_failed'  => $failed,
+            'sps_stats'   => SyncLog::stats($filters),
+            'sps_filters' => $filters,
+            'sps_qs'      => $qs,
+            'sps_page'    => $page,
+            'sps_pages'   => max(1, (int)ceil($total / $per)),
+            'sps_total'   => $total,
+            'sps_shops'   => $this->role() === 'MAIN' ? SPSRemoteShop::getAll() : array(),
+            'sps_days'    => (int)Configuration::get('STOCKPRICESYNC_LOG_DAYS'),
+        ));
+    }
+
+    private function exportCsv(array $filters)
+    {
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
         header('Content-Type: text/csv; charset=utf-8');
-        header('Content-Disposition: attachment; filename=' . $filename);
-        
-        // Output
-        echo $content;
+        header('Content-Disposition: attachment; filename=stockpricesync_registros_' . date('Ymd_His') . '.csv');
+        $fh = fopen('php://output', 'w');
+        fwrite($fh, "\xEF\xBB\xBF");
+        fputcsv($fh, array('Fecha', 'Tienda', 'Tipo', 'Referencia', 'Combinación', 'Stock antes', 'Stock después', 'Precio antes', 'Precio después', 'Estado', 'Detalle'), ';');
+        $offset = 0;
+        do {
+            $rows = SyncLog::getFilteredLogs($filters, 1000, $offset);
+            foreach ($rows as $l) {
+                fputcsv($fh, array(self::fmtDate($l['date_add']), $l['shop_name'] ?: ($this->role() === 'MAIN' ? '' : 'Esta tienda'), $l['sync_type'],
+                    $l['product_reference'], $l['combination_reference'], $l['quantity_old'], $l['quantity_new'],
+                    $l['price_old'] !== null ? number_format($l['price_old'], 2, ',', '') : '', $l['price_new'] !== null ? number_format($l['price_new'], 2, ',', '') : '',
+                    (int)$l['status'] ? ((int)$l['log_level'] === 2 ? 'Aviso' : 'Bien') : 'Error', $l['message']), ';');
+            }
+            $offset += 1000;
+        } while (count($rows) === 1000 && $offset < 100000);
+        fclose($fh);
         exit;
     }
 
-    /**
-     * Get filtered logs
-     */
-    private function getFilteredLogs($filters = [], $limit = 100, $offset = 0)
-    {
-        // Load the SyncLog class if needed
-        require_once(_PS_MODULE_DIR_ . 'stockpricesync/classes/SyncLog.php');
-        
-        return SyncLog::getFilteredLogs($filters, $limit, $offset);
-    }
+    // =====================================================================
+    // AJUSTES
+    // =====================================================================
 
-    /**
-     * Count filtered logs
-     */
-    private function countFilteredLogs($filters = [])
+    private function pageSettings()
     {
-        // Load the SyncLog class if needed
-        require_once(_PS_MODULE_DIR_ . 'stockpricesync/classes/SyncLog.php');
-        
-        return SyncLog::countFilteredLogs($filters);
-    }
-
-    /**
-     * Get logs statistics
-     */
-    private function getLogsStatistics($filters = [])
-    {
-        $stats = [
-            'total' => 0,
-            'success' => 0,
-            'error' => 0,
-            'stock_syncs' => 0,
-            'price_syncs' => 0,
-            'success_rate' => 0
-        ];
-        
-        // Load the SyncLog class if needed
-        require_once(_PS_MODULE_DIR_ . 'stockpricesync/classes/SyncLog.php');
-        
-        // Count total logs
-        $stats['total'] = SyncLog::countFilteredLogs($filters);
-        
-        // Success count
-        $successFilters = $filters;
-        $successFilters['status'] = 1;
-        $stats['success'] = SyncLog::countFilteredLogs($successFilters);
-        
-        // Error count
-        $errorFilters = $filters;
-        $errorFilters['status'] = 0;
-        $stats['error'] = SyncLog::countFilteredLogs($errorFilters);
-        
-        // Stock syncs
-        $stockFilters = $filters;
-        $stockFilters['sync_type'] = 'stock';
-        $stats['stock_syncs'] = SyncLog::countFilteredLogs($stockFilters);
-        
-        // Price syncs
-        $priceFilters = $filters;
-        $priceFilters['sync_type'] = 'price';
-        $stats['price_syncs'] = SyncLog::countFilteredLogs($priceFilters);
-        
-        // Calculate success rate
-        if ($stats['total'] > 0) {
-            $stats['success_rate'] = round(($stats['success'] / $stats['total']) * 100);
+        $main = $this->role() === 'MAIN';
+        if (Tools::getValue('sps_action') === 'reset' && Tools::getValue('sps_confirm') === '1') {
+            SpsSchema::drop();
+            SpsSchema::create();
+            foreach (array('SHOP_TYPE', 'MAIN_SHOP_URL', 'API_KEY', 'PRICE_OWNER', 'MASTER_RULE', 'MAIN_VERSION', 'MAIN_NAME', 'LAST_RECEIVED') as $k) {
+                Configuration::updateValue('STOCKPRICESYNC_' . $k, '');
+            }
+            return $this->redirect('panel', '', 'Módulo puesto a cero: tiendas, cola y registros borrados. Elige de nuevo el papel de la tienda.');
         }
-        
-        return $stats;
-    }
-    
-    /**
-     * Hook for product updates
-     */
-    public function hookActionProductUpdate($params)
-    {
-        // Only for main shop
-        if (Configuration::get('STOCKPRICESYNC_SHOP_TYPE') != 'MAIN' || 
-            !Configuration::get('STOCKPRICESYNC_REAL_TIME_SYNC')) {
-            return;
+        if (Tools::isSubmit('submitSpsSettings')) {
+            Configuration::updateValue('STOCKPRICESYNC_VERIFY_SSL', (int)Tools::getValue('STOCKPRICESYNC_VERIFY_SSL'));
+            Configuration::updateValue('STOCKPRICESYNC_LOG_DAYS', max(1, min(365, (int)Tools::getValue('STOCKPRICESYNC_LOG_DAYS'))));
+            if ($main) {
+                foreach (array('REAL_TIME_SYNC', 'SYNC_STOCK', 'SYNC_PRICE', 'NIGHTLY') as $k) {
+                    Configuration::updateValue('STOCKPRICESYNC_' . $k, (int)Tools::getValue('STOCKPRICESYNC_' . $k));
+                }
+                Configuration::updateValue('STOCKPRICESYNC_BATCH_SIZE', max(1, min(100, (int)Tools::getValue('STOCKPRICESYNC_BATCH_SIZE'))));
+            }
+            return $this->redirect('settings', '', 'Ajustes guardados.');
         }
-        
-        // Get the product object
-        if (!isset($params['product']) || !($params['product'] instanceof Product)) {
-            return;
+        $inputs = array();
+        if ($main) {
+            $inputs[] = $this->sw('STOCKPRICESYNC_REAL_TIME_SYNC', 'Enviar al momento', 'Cada cambio de stock o precio se apunta y se envía en cuanto termina la página (sin hacer esperar al cliente). Desactivado: solo lo envía el cron o «Enviar todo».');
+            $inputs[] = $this->sw('STOCKPRICESYNC_SYNC_STOCK', 'Enviar stock (todas las hijas)');
+            $inputs[] = $this->sw('STOCKPRICESYNC_SYNC_PRICE', 'Enviar precios (todas las hijas)');
+            $inputs[] = $this->sw('STOCKPRICESYNC_NIGHTLY', 'Reenviar todo cada noche', 'A partir de las 3:00, con el cron. Útil si cambias precios o stock con importaciones que no avisan a los módulos.');
+            $inputs[] = array('type' => 'text', 'label' => 'Productos por envío', 'name' => 'STOCKPRICESYNC_BATCH_SIZE', 'col' => 2, 'desc' => 'Entre 1 y 100. Bájalo si alguna hija va justa de tiempo de ejecución.');
         }
-        
-        $product = $params['product'];
-        
-        // Skip products without reference
-        if (empty($product->reference)) {
-            return;
+        $inputs[] = $this->sw('STOCKPRICESYNC_VERIFY_SSL', 'Verificar SSL', 'Desactívalo solo si la otra tienda tiene un certificado propio o caducado.');
+        $inputs[] = array('type' => 'text', 'label' => 'Días que se guardan los registros', 'name' => 'STOCKPRICESYNC_LOG_DAYS', 'col' => 2);
+        $form = array('form' => array('legend' => array('title' => 'Ajustes', 'icon' => 'icon-cogs'), 'input' => $inputs, 'submit' => array('title' => 'Guardar')));
+        $values = array();
+        foreach (array('REAL_TIME_SYNC', 'SYNC_STOCK', 'SYNC_PRICE', 'NIGHTLY', 'BATCH_SIZE', 'VERIFY_SSL', 'LOG_DAYS') as $k) {
+            $values['STOCKPRICESYNC_' . $k] = Configuration::get('STOCKPRICESYNC_' . $k);
         }
-        
-        // Process stock update if enabled
-        if (Configuration::get('STOCKPRICESYNC_SYNC_STOCK')) {
-            $id_product = (int)$product->id;
-            $quantity = StockAvailable::getQuantityAvailableByProduct($id_product, 0);
-            
-            require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
-            $sender = new StockPriceSenderService();
-            $sender->processStockUpdate($product->reference, null, $quantity);
-        }
-        
-        // Process price update if enabled
-        if (Configuration::get('STOCKPRICESYNC_SYNC_PRICE')) {
-            require_once(dirname(__FILE__).'/services/StockPriceSenderService.php');
-            $sender = new StockPriceSenderService();
-            $sender->processPriceUpdate($product);
-        }
+        return $this->helper('settings', 'submitSpsSettings', $values)->generateForm(array($form)) . $this->tpl('settings_extra.tpl', array());
     }
 }

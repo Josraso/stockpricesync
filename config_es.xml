@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<module>
+    <name>stockpricesync</name>
+    <displayName><![CDATA[Sincronizador de stock y precios]]></displayName>
+    <version><![CDATA[2.1.0]]></version>
+    <description><![CDATA[Envía stock, precios y precios especiales de la tienda principal a sus tiendas hijas, emparejando por referencia.]]></description>
+    <author><![CDATA[josra]]></author>
+    <tab><![CDATA[administration]]></tab>
+    <confirmUninstall><![CDATA[Se borrarán las tiendas hijas, la cola y los registros. ¿Seguro?]]></confirmUninstall>
+    <is_configurable>1</is_configurable>
+    <need_instance>0</need_instance>
+    <limited_countries></limited_countries>
+</module>

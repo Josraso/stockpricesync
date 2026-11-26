@@ -3,6 +3,7 @@
  * API 2.0: index.php?fc=module&module=stockpricesync&controller=api&action=X
  *   ping            (cualquiera, sin firma)  → versión y papel
  *   receive         (HIJA)       la principal envía stock/precios
+ *   catalog         (HIJA)       la principal pide sus productos para ver cuáles no tienen pareja
  *   hello, request  (PRINCIPAL)  la hija prueba la conexión / pide que le reenvíen productos
  *
  * @author    josra
@@ -65,7 +66,7 @@ class StockpricesyncApiModuleFrontController extends ModuleFrontController
             $this->out(200, array('success' => true, 'sps' => SpsApi::PROTOCOL, 'version' => StockPriceSync::MODULE_VERSION,
                 'role' => $role, 'ps' => _PS_VERSION_, 'php' => PHP_VERSION));
         }
-        if (in_array($action, array('receive')) && $role !== 'CHILD') {
+        if (in_array($action, array('receive', 'catalog')) && $role !== 'CHILD') {
             $this->out(403, array('success' => false, 'error' => 'La tienda ' . Configuration::get('PS_SHOP_NAME') . ' no está configurada como hija en stockpricesync (papel: ' . ($role ?: 'sin elegir') . ').'));
         }
         if (in_array($action, array('hello', 'request')) && $role !== 'MAIN') {
@@ -74,6 +75,9 @@ class StockpricesyncApiModuleFrontController extends ModuleFrontController
         switch ($action) {
             case 'receive':
                 $this->receive();
+                break;
+            case 'catalog':
+                $this->catalog();
                 break;
             case 'hello':
                 $this->hello();
@@ -104,7 +108,8 @@ class StockpricesyncApiModuleFrontController extends ModuleFrontController
 
     // ------------------------------------------------------------ HIJA
 
-    private function receive()
+    /** Clave de la hija y firma de la principal; devuelve el cuerpo */
+    private function childAuth()
     {
         $key = (string)Configuration::get('STOCKPRICESYNC_API_KEY');
         if ($key === '') {
@@ -113,7 +118,22 @@ class StockpricesyncApiModuleFrontController extends ModuleFrontController
         if (!hash_equals(SpsApi::keyId($key), (string)$this->header('X-SPS-Key-Id'))) {
             $this->out(401, array('success' => false, 'error' => 'La clave de la principal no coincide con la guardada en la hija ' . Configuration::get('PS_SHOP_NAME') . '.'));
         }
-        $data = $this->readSigned($key);
+        return $this->readSigned($key);
+    }
+
+    /** Productos de esta hija (por páginas) para que la principal compare referencias */
+    private function catalog()
+    {
+        $data = $this->childAuth();
+        @set_time_limit(120);
+        $offset = isset($data['offset']) ? max(0, (int)$data['offset']) : 0;
+        $limit = isset($data['limit']) ? min(2000, max(1, (int)$data['limit'])) : 1000;
+        $this->out(200, array_merge(array('success' => true), SpsMatch::childCatalog($offset, $limit)));
+    }
+
+    private function receive()
+    {
+        $data = $this->childAuth();
         @set_time_limit(180);
         Configuration::updateValue('STOCKPRICESYNC_MAIN_VERSION', '2');
         $receiver = new SpsReceiver();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.0 — 2026-11-26
+
+- Nueva pestaña «Productos sin pareja» en la principal (y botón «Sin pareja» en cada tienda hija del panel): pide a la hija su catálogo y enseña qué productos no se van a actualizar y por qué. Por ejemplo, que no existen en la principal, que tienen la referencia repetida, que no tienen referencia ni EAN, o que en una tienda tienen combinaciones y en la otra no.
+- Se puede filtrar por motivo y descargar en CSV. No cambia nada en ninguna tienda.
+- La hija tiene que tener también la 2.2.0.
+
 ## 2.1.0 — 2026-11-26
 
 - Arreglado: cuando en la principal la referencia es de una combinación y en la hija es un producto sin combinaciones, ya no sale «no encontrados en la principal». La principal busca la referencia (o el EAN) también en las combinaciones.

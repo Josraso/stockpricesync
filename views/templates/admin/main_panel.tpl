@@ -32,6 +32,7 @@
                     <td class="text-right">
                         <div class="btn-group">
                             <button type="button" class="btn btn-default btn-sm" data-sps-test="shop" data-id="{$s.id_shop_remote|intval}"><i class="icon-signal"></i> Probar</button>
+                            <a class="btn btn-default btn-sm" href="{$sps_base|escape:'html':'UTF-8'}&amp;sps_section=match&amp;id_shop_remote={$s.id_shop_remote|intval}" title="Productos de esta hija que no tienen pareja en la principal"><i class="icon-search"></i> Sin pareja</a>
                             {if $s.active}<button type="button" class="btn btn-default btn-sm" data-sps-sendall data-id="{$s.id_shop_remote|intval}" data-type="both"
                                 data-sps-ask="Se enviará el stock y el precio de todo el catálogo a {$s.name|escape:'html':'UTF-8'}. ¿Seguir?"><i class="icon-upload"></i> Enviar todo</button>{/if}
                         </div>

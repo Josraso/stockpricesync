@@ -197,5 +197,25 @@
         });
 
         each('[data-sps-rule]', ruleExample);
+
+        // Comparar con una hija: botón ocupado mientras carga
+        each('[data-sps-busy]', function (btn) {
+            btn.form.addEventListener('submit', function () {
+                btn.disabled = true;
+                btn.innerHTML = '<i class="icon-refresh icon-spin"></i> ' + btn.getAttribute('data-sps-busy');
+            });
+        });
+
+        // Productos sin pareja: filtrar por motivo
+        each('[data-sps-kind]', function (a) {
+            a.addEventListener('click', function (e) {
+                e.preventDefault();
+                var kind = a.getAttribute('data-sps-kind');
+                each('[data-sps-kind]', function (o) { o.classList.toggle('active', o === a); });
+                each('#sps-match-table tbody tr', function (tr) {
+                    tr.style.display = kind === '' || tr.getAttribute('data-kind') === kind ? '' : 'none';
+                });
+            });
+        });
     });
 })();

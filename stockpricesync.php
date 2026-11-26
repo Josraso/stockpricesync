@@ -15,7 +15,7 @@ require_once dirname(__FILE__) . '/classes/SpsLoader.php';
 
 class StockPriceSync extends Module
 {
-    const MODULE_VERSION = '2.1.0';
+    const MODULE_VERSION = '2.2.0';
     const VERSION_SCHEMA = '2.0.0';
 
     private $msgs = array('ok' => array(), 'warning' => array(), 'error' => array());
@@ -267,6 +267,9 @@ class StockPriceSync extends Module
                 case 'shops':
                     $html = $this->pageShops();
                     break;
+                case 'match':
+                    $html = $this->pageMatch();
+                    break;
                 case 'logs':
                     $html = $this->pageLogs();
                     break;
@@ -310,7 +313,7 @@ class StockPriceSync extends Module
     private function renderNav($current)
     {
         $tabs = $this->role() === 'MAIN'
-            ? array('panel' => 'Panel', 'shops' => 'Tiendas hijas', 'logs' => 'Registros', 'settings' => 'Ajustes')
+            ? array('panel' => 'Panel', 'shops' => 'Tiendas hijas', 'match' => 'Productos sin pareja', 'logs' => 'Registros', 'settings' => 'Ajustes')
             : array('panel' => 'Conexión', 'price' => 'Regla de precio', 'logs' => 'Registros', 'settings' => 'Ajustes');
         return $this->tpl('nav.tpl', array('sps_tabs' => $tabs, 'sps_current' => $current));
     }
@@ -548,6 +551,83 @@ class StockPriceSync extends Module
             'sps_last_cron' => self::fmtDate(Configuration::get('STOCKPRICESYNC_LAST_CRON')),
             'sps_cron_late' => !Configuration::get('STOCKPRICESYNC_LAST_CRON') || strtotime(Configuration::get('STOCKPRICESYNC_LAST_CRON')) < time() - 1800,
         ));
+    }
+
+    /** Productos de una hija que no tienen pareja en la principal */
+    private function pageMatch()
+    {
+        $shops = SPSRemoteShop::getAll();
+        $id = (int)Tools::getValue('id_shop_remote');
+        $kind = (string)Tools::getValue('sps_kind');
+        $result = null;
+        $shop = null;
+        if ($id && (Tools::isSubmit('submitSpsMatch') || Tools::getValue('sps_action') === 'csv')) {
+            $shop = SPSRemoteShop::getRow($id);
+            if (!$shop) {
+                $this->msg('error', 'Esa tienda hija ya no existe.');
+            } else {
+                $result = SpsMatch::compare($shop);
+                if ($result['error']) {
+                    $this->msg('error', Tools::safeOutput($result['error']));
+                    $result = null;
+                } elseif (Tools::getValue('sps_action') === 'csv') {
+                    $this->exportMatchCsv($shop, $result['rows']);
+                }
+            }
+        }
+        $rows = array();
+        $kinds = array();
+        if ($result) {
+            foreach ($result['rows'] as $r) {
+                $kinds[$r['kind']] = isset($kinds[$r['kind']]) ? $kinds[$r['kind']] + 1 : 1;
+                if ($kind === '' || $r['kind'] === $kind) {
+                    $rows[] = $r;
+                }
+            }
+        }
+        return $this->tpl('match.tpl', array(
+            'sps_shops'    => $shops,
+            'sps_id'       => $id,
+            'sps_kind'     => $kind,
+            'sps_result'   => $result,
+            'sps_rows'     => array_slice($rows, 0, 1000),
+            'sps_rows_n'   => count($rows),
+            'sps_kinds'    => $kinds,
+            'sps_kind_names' => self::matchKinds(),
+            'sps_shop'     => $shop,
+            'sps_checked'  => date('d/m/Y H:i'),
+        ));
+    }
+
+    private static function matchKinds()
+    {
+        return array(
+            'missing'  => 'No existen en la principal',
+            'combo'    => 'Combinaciones que no están en la principal',
+            'nocombos' => 'Con combinaciones en una tienda y en la otra no',
+            'dup'      => 'Referencia o EAN repetido en la hija',
+            'dupmain'  => 'Referencia o EAN repetido en la principal',
+            'noref'    => 'Sin referencia ni EAN',
+        );
+    }
+
+    private function exportMatchCsv(array $shop, array $rows)
+    {
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+        $kinds = self::matchKinds();
+        header('Content-Type: text/csv; charset=utf-8');
+        header('Content-Disposition: attachment; filename=stockpricesync_sin_pareja_' . preg_replace('/[^a-z0-9]+/i', '_', $shop['name']) . '_' . date('Ymd_His') . '.csv');
+        $fh = fopen('php://output', 'w');
+        fwrite($fh, "\xEF\xBB\xBF");
+        fputcsv($fh, array('ID en la hija', 'Referencia', 'EAN', 'Combinación', 'Nombre', 'Activo', 'Problema', 'Detalle'), ';');
+        foreach ($rows as $r) {
+            fputcsv($fh, array($r['id'], $r['reference'], $r['ean13'], $r['combo'], $r['name'], $r['active'] ? 'Sí' : 'No',
+                isset($kinds[$r['kind']]) ? $kinds[$r['kind']] : $r['kind'], $r['reason']), ';');
+        }
+        fclose($fh);
+        exit;
     }
 
     private function pageShops()

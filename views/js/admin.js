@@ -206,16 +206,32 @@
             });
         });
 
-        // Productos sin pareja: filtrar por motivo
+        // Productos sin pareja: filtrar por motivo y por activo
+        var matchKind = '';
+        function matchFilter() {
+            var sel = document.querySelector('[data-sps-active]');
+            var act = sel ? sel.value : '';
+            var shown = 0;
+            each('#sps-match-table tbody tr', function (tr) {
+                var ok = (matchKind === '' || tr.getAttribute('data-kind') === matchKind)
+                    && (act === '' || tr.getAttribute('data-active') === act);
+                tr.style.display = ok ? '' : 'none';
+                if (ok) { shown++; }
+            });
+            var c = document.querySelector('[data-sps-match-count]');
+            if (c) { c.textContent = shown + ' en pantalla'; }
+        }
         each('[data-sps-kind]', function (a) {
             a.addEventListener('click', function (e) {
                 e.preventDefault();
-                var kind = a.getAttribute('data-sps-kind');
+                matchKind = a.getAttribute('data-sps-kind');
                 each('[data-sps-kind]', function (o) { o.classList.toggle('active', o === a); });
-                each('#sps-match-table tbody tr', function (tr) {
-                    tr.style.display = kind === '' || tr.getAttribute('data-kind') === kind ? '' : 'none';
-                });
+                matchFilter();
             });
         });
+        each('[data-sps-active]', function (s) {
+            s.addEventListener('change', matchFilter);
+        });
+        if (document.getElementById('sps-match-table')) { matchFilter(); }
     });
 })();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.1 — 2026-11-30
+
+- «Productos sin pareja»: nuevo filtro por activos o no activos, y en cada producto un enlace a su ficha en el back-office de la hija y otro a su página en la tienda. El CSV también los lleva.
+- El enlace a la ficha funciona igual en PrestaShop 1.7, 8 y 9. Si no has entrado en la hija, primero te pide iniciar sesión.
+- Si aún no sale el enlace a la ficha, entra una vez en el back-office de la hija con esta versión: así el módulo aprende la dirección de su back-office.
+
 ## 2.2.0 — 2026-11-26
 
 - Nueva pestaña «Productos sin pareja» en la principal (y botón «Sin pareja» en cada tienda hija del panel): pide a la hija su catálogo y enseña qué productos no se van a actualizar y por qué. Por ejemplo, que no existen en la principal, que tienen la referencia repetida, que no tienen referencia ni EAN, o que en una tienda tienen combinaciones y en la otra no.

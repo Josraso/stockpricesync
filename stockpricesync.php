@@ -15,7 +15,7 @@ require_once dirname(__FILE__) . '/classes/SpsLoader.php';
 
 class StockPriceSync extends Module
 {
-    const MODULE_VERSION = '2.2.0';
+    const MODULE_VERSION = '2.2.1';
     const VERSION_SCHEMA = '2.0.0';
 
     private $msgs = array('ok' => array(), 'warning' => array(), 'error' => array());
@@ -75,7 +75,7 @@ class StockPriceSync extends Module
         SpsSchema::drop();
         foreach (array('SHOP_TYPE', 'MAIN_SHOP_URL', 'API_KEY', 'SHOP_NAME', 'SYNC_STOCK', 'SYNC_PRICE', 'REAL_TIME_SYNC', 'BATCH_SIZE',
             'VERIFY_SSL', 'CRON_TOKEN', 'LOG_DAYS', 'NIGHTLY', 'NIGHTLY_LAST', 'RULE_PERCENT', 'RULE_FIXED', 'RULE_ROUNDING', 'PRICE_OWNER',
-            'MASTER_RULE', 'MAIN_VERSION', 'MAIN_NAME', 'LAST_RECEIVED', 'LAST_CRON', 'SCHEMA_2') as $k) {
+            'MASTER_RULE', 'MAIN_VERSION', 'MAIN_NAME', 'LAST_RECEIVED', 'LAST_CRON', 'SCHEMA_2', 'ADMIN_DIR') as $k) {
             Configuration::deleteByName('STOCKPRICESYNC_' . $k);
         }
         foreach (array('TS', 'INFO', 'SU', 'LT') as $k) {
@@ -177,7 +177,22 @@ class StockPriceSync extends Module
     /** Aviso periódico al servidor de actualizaciones (solo en el back-office) */
     public function hookActionAdminControllerSetMedia($params)
     {
+        $this->rememberAdminDir();
         $this->getUpdater()->maybePing();
+    }
+
+    /**
+     * Carpeta del back-office de esta tienda: la API (que corre en el front) la necesita para dar a la
+     * principal el enlace a la ficha de cada producto. Solo se guarda si cambia.
+     */
+    public function rememberAdminDir()
+    {
+        if (defined('_PS_ADMIN_DIR_')) {
+            $dir = basename(_PS_ADMIN_DIR_);
+            if ($dir !== '' && Configuration::getGlobalValue('STOCKPRICESYNC_ADMIN_DIR') !== $dir) {
+                Configuration::updateGlobalValue('STOCKPRICESYNC_ADMIN_DIR', $dir);
+            }
+        }
     }
 
     /** PS 8.1+: la versión nueva aparece en Gestor de módulos > Actualizaciones */
@@ -246,6 +261,7 @@ class StockPriceSync extends Module
     {
         SpsSchema::repair();
         $this->syncHooks();
+        $this->rememberAdminDir();
 
         if (Tools::getValue('sps_ajax')) {
             $this->ajax((string)Tools::getValue('sps_ajax'));
@@ -621,10 +637,10 @@ class StockPriceSync extends Module
         header('Content-Disposition: attachment; filename=stockpricesync_sin_pareja_' . preg_replace('/[^a-z0-9]+/i', '_', $shop['name']) . '_' . date('Ymd_His') . '.csv');
         $fh = fopen('php://output', 'w');
         fwrite($fh, "\xEF\xBB\xBF");
-        fputcsv($fh, array('ID en la hija', 'Referencia', 'EAN', 'Combinación', 'Nombre', 'Activo', 'Problema', 'Detalle'), ';');
+        fputcsv($fh, array('ID en la hija', 'Referencia', 'EAN', 'Combinación', 'Nombre', 'Activo', 'Problema', 'Detalle', 'Ficha en el back-office', 'Página en la tienda'), ';');
         foreach ($rows as $r) {
             fputcsv($fh, array($r['id'], $r['reference'], $r['ean13'], $r['combo'], $r['name'], $r['active'] ? 'Sí' : 'No',
-                isset($kinds[$r['kind']]) ? $kinds[$r['kind']] : $r['kind'], $r['reason']), ';');
+                isset($kinds[$r['kind']]) ? $kinds[$r['kind']] : $r['kind'], $r['reason'], $r['admin_url'], $r['front_url']), ';');
         }
         fclose($fh);
         exit;

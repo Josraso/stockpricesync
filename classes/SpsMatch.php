@@ -30,9 +30,22 @@ class SpsMatch
              LEFT JOIN `' . _DB_PREFIX_ . 'product_lang` pl ON pl.id_product = p.id_product AND pl.id_lang = ' . $idLang . ' AND pl.id_shop = ' . $idShop . '
              ORDER BY p.id_product LIMIT ' . (int)$offset . ', ' . (int)$limit
         ) ?: array();
+        // Enlace a la ficha: la dirección antigua de AdminProducts la convierte cada versión (1.7 a 9) a su ficha
+        // de producto; sin token, PrestaShop pide entrar o confirmar y después abre la ficha.
+        $shopUrl = Tools::getShopDomainSsl(true) . __PS_BASE_URI__;
+        $adminDir = (string)Configuration::getGlobalValue('STOCKPRICESYNC_ADMIN_DIR');
+        $link = Context::getContext()->link;
         $products = array();
         foreach ($rows as $r) {
+            $front = '';
+            try {
+                $front = (string)$link->getProductLink((int)$r['id_product']);
+            } catch (Exception $e) {
+                $front = $shopUrl . 'index.php?id_product=' . (int)$r['id_product'] . '&controller=product';
+            }
             $products[(int)$r['id_product']] = array(
+                'admin_url' => $adminDir !== '' ? $shopUrl . $adminDir . '/index.php?controller=AdminProducts&id_product=' . (int)$r['id_product'] . '&updateproduct' : '',
+                'front_url' => $front,
                 'id'        => (int)$r['id_product'],
                 'reference' => (string)$r['reference'],
                 'ean13'     => (string)$r['ean13'],
@@ -115,7 +128,8 @@ class SpsMatch
             $ref = (string)$p['reference'];
             $ean = (string)$p['ean13'];
             $base = array('id' => (int)$p['id'], 'combo' => '', 'reference' => $ref, 'ean13' => $ean,
-                'name' => (string)$p['name'], 'active' => (int)$p['active']);
+                'name' => (string)$p['name'], 'active' => (int)$p['active'],
+                'admin_url' => isset($p['admin_url']) ? (string)$p['admin_url'] : '', 'front_url' => isset($p['front_url']) ? (string)$p['front_url'] : '');
 
             if ($ref === '' && $ean === '') {
                 $out['rows'][] = $base + array('kind' => 'noref', 'reason' => 'No tiene referencia ni EAN: no se puede emparejar.');
@@ -159,11 +173,10 @@ class SpsMatch
                     $hit = ($cr !== '' && isset($mainCombos['r'][$cr])) || ($ce !== '' && isset($mainCombos['e'][$ce]));
                     if (!$hit) {
                         $bad++;
-                        $out['rows'][] = array('id' => (int)$p['id'], 'combo' => $cr !== '' ? $cr : ($ce !== '' ? 'EAN ' . $ce : '#' . (int)$c['id']),
-                            'reference' => $ref, 'ean13' => $ean, 'name' => (string)$p['name'], 'active' => (int)$p['active'], 'kind' => 'combo',
+                        $out['rows'][] = array('combo' => $cr !== '' ? $cr : ($ce !== '' ? 'EAN ' . $ce : '#' . (int)$c['id']), 'kind' => 'combo',
                             'reason' => $cr === '' && $ce === ''
                                 ? 'Combinación sin referencia ni EAN.'
-                                : 'Esta combinación no está en el producto de la principal (#' . $m['id'] . ').');
+                                : 'Esta combinación no está en el producto de la principal (#' . $m['id'] . ').') + $base;
                     }
                 }
                 if ($bad) {

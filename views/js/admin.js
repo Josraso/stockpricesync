@@ -113,23 +113,141 @@
             if (t + 0.000001 < f) { t += 1; }
             return Math.round(t * 100) / 100;
         };
+        var lastCat = null;
+        var checked = function (a, b) { return document.querySelector('[name="' + a + '"]:checked') || document.querySelector('[name="' + b + '"]:checked'); };
         var paint = function () {
-            var pct = Math.max(-99, Math.min(1000, num(pctEl))), fix = num(fixEl), mode = rndEl ? rndEl.value : '';
+            var scope = checked('rule_scope', 'STOCKPRICESYNC_RULE_SCOPE');
+            var byCat = scope && scope.value === 'cat';
+            var taxEl = checked('rule_fixed_tax', 'STOCKPRICESYNC_RULE_FIXED_TAX');
+            var withTax = taxEl && taxEl.value === '1';
+            var pct, fix, label = '';
+            if (byCat) {
+                if (!lastCat) {
+                    each('[data-sps-cats] tr[data-cat]', function (tr) {
+                        if (!lastCat && (tr.querySelector('[name^="cat_pct"]').value !== '' || tr.querySelector('[name^="cat_fix"]').value !== '')) { lastCat = tr; }
+                    });
+                }
+                if (!lastCat) {
+                    out.textContent = 'Pon el % o el importe en alguna categoría para ver un ejemplo.';
+                    return;
+                }
+                pct = num(lastCat.querySelector('[name^="cat_pct"]'));
+                fix = num(lastCat.querySelector('[name^="cat_fix"]'));
+                label = 'Categoría «' + lastCat.querySelector('td').textContent.replace(/\s+/g, ' ').trim() + '». ';
+            } else {
+                pct = num(pctEl);
+                fix = num(fixEl);
+            }
+            pct = Math.max(-99, Math.min(1000, pct));
+            var mode = rndEl ? rndEl.value : '';
             var t = 1 + rate / 100;
             var p = 100;
+            if (byCat && !pct && !fix) {
+                mode = '';
+            }
             if (pct || fix || mode !== '') {
-                p = Math.max(0, 100 * (1 + pct / 100) + fix);
+                p = Math.max(0, 100 * (1 + pct / 100) + (withTax ? fix / t : fix));
                 if (mode !== '' && p > 0) { p = roundFinal(p * t, mode) / t; }
             }
             var owner = document.querySelector('[name="price_owner"]:checked');
-            out.textContent = (owner && owner.value !== 'master' ? '(Ahora manda la hija; si eligieras la principal) ' : '')
+            out.textContent = (owner && owner.value !== 'master' ? '(Ahora manda la hija; si eligieras la principal) ' : '') + label
                 + 'Ejemplo con IVA ' + String(rate).replace('.', ',') + ' %: principal 100,00 € sin IVA → ' + fmt(p) + ' € sin IVA / ' + fmt(p * t) + ' € con IVA';
         };
-        each('[name="rule_percent"],[name="rule_fixed"],[name="rule_rounding"],[name="price_owner"],[name="STOCKPRICESYNC_RULE_PERCENT"],[name="STOCKPRICESYNC_RULE_FIXED"],[name="STOCKPRICESYNC_RULE_ROUNDING"]', function (el) {
+        each('[name="rule_percent"],[name="rule_fixed"],[name="rule_rounding"],[name="price_owner"],[name="rule_scope"],[name="rule_fixed_tax"],[name="STOCKPRICESYNC_RULE_PERCENT"],[name="STOCKPRICESYNC_RULE_FIXED"],[name="STOCKPRICESYNC_RULE_ROUNDING"],[name="STOCKPRICESYNC_RULE_SCOPE"],[name="STOCKPRICESYNC_RULE_FIXED_TAX"]', function (el) {
             el.addEventListener('input', paint);
             el.addEventListener('change', paint);
         });
+        each('[data-sps-cats] [data-sps-cat-input]', function (el) {
+            var tr = el.closest('tr');
+            el.addEventListener('focus', function () { lastCat = tr; paint(); });
+            el.addEventListener('input', function () { lastCat = tr; paint(); });
+        });
         paint();
+    }
+
+    /** Regla por categorías: mostrar el árbol o el % e importe generales, plegar, buscar */
+    function catRules(box) {
+        var group = function (name) {
+            var el = document.querySelector('[name="' + name + '"]');
+            return el ? el.closest('.form-group') : null;
+        };
+        var rows = box.querySelectorAll('tr[data-cat]');
+        var collapsed = {};
+        var hiddenByParent = function (tr) {
+            var parent = tr.getAttribute('data-parent');
+            while (parent && collapsed[parent] !== undefined) {
+                if (collapsed[parent]) { return true; }
+                var p = box.querySelector('tr[data-cat="' + parent + '"]');
+                parent = p ? p.getAttribute('data-parent') : null;
+            }
+            return false;
+        };
+        var search = box.querySelector('[data-sps-cat-search]');
+        var only = box.querySelector('[data-sps-cat-only]');
+        var count = box.querySelector('[data-sps-cat-count]');
+        var refresh = function () {
+            var q = search ? search.value.trim().toLowerCase() : '';
+            var withRule = 0;
+            for (var i = 0; i < rows.length; i++) {
+                var tr = rows[i];
+                var has = tr.querySelector('[name^="cat_pct"]').value.trim() !== '' || tr.querySelector('[name^="cat_fix"]').value.trim() !== '';
+                tr.classList.toggle('success', has);
+                if (has) { withRule++; }
+                var show;
+                if (q !== '') {
+                    show = tr.getAttribute('data-name').indexOf(q) !== -1;
+                } else {
+                    show = !hiddenByParent(tr);
+                }
+                if (only && only.checked && !has) { show = false; }
+                tr.style.display = show ? '' : 'none';
+                var icon = tr.querySelector('[data-sps-cat-toggle] i');
+                if (icon) { icon.className = collapsed[tr.getAttribute('data-cat')] ? 'icon-caret-right' : 'icon-caret-down'; }
+            }
+            if (count) { count.textContent = withRule + ' categorías con regla'; }
+        };
+        for (var i = 0; i < rows.length; i++) {
+            collapsed[rows[i].getAttribute('data-cat')] = false;
+        }
+        each('[data-sps-cat-toggle]', function (a) {
+            a.addEventListener('click', function (e) {
+                e.preventDefault();
+                var id = a.closest('tr').getAttribute('data-cat');
+                collapsed[id] = !collapsed[id];
+                refresh();
+            });
+        });
+        each('[data-sps-cat-all]', function (b) {
+            b.addEventListener('click', function () {
+                var open = b.getAttribute('data-sps-cat-all') === '1';
+                for (var k in collapsed) {
+                    if (collapsed.hasOwnProperty(k)) {
+                        var tr = box.querySelector('tr[data-cat="' + k + '"]');
+                        // Plegar todo: quedan a la vista las categorías principales
+                        collapsed[k] = !open && tr && tr.querySelector('[data-sps-cat-toggle]') ? true : false;
+                    }
+                }
+                refresh();
+            });
+        });
+        if (search) { search.addEventListener('input', refresh); }
+        if (only) { only.addEventListener('change', refresh); }
+        each('[data-sps-cats] [data-sps-cat-input]', function (el) { el.addEventListener('input', refresh); });
+
+        var scopeName = document.querySelector('[name="rule_scope"]') ? 'rule_scope' : 'STOCKPRICESYNC_RULE_SCOPE';
+        var prefix = scopeName === 'rule_scope' ? 'rule_' : 'STOCKPRICESYNC_RULE_';
+        var toggleScope = function () {
+            var sel = document.querySelector('[name="' + scopeName + '"]:checked');
+            var byCat = sel && sel.value === 'cat';
+            var g;
+            if ((g = group(prefix + 'PERCENT')) || (g = group(prefix + 'percent'))) { g.style.display = byCat ? 'none' : ''; }
+            if ((g = group(prefix + 'FIXED')) || (g = group(prefix + 'fixed'))) { g.style.display = byCat ? 'none' : ''; }
+            var tree = box.closest('.form-group');
+            if (tree) { tree.style.display = byCat ? '' : 'none'; }
+        };
+        each('[name="' + scopeName + '"]', function (el) { el.addEventListener('change', toggleScope); });
+        toggleScope();
+        refresh();
     }
 
     document.addEventListener('DOMContentLoaded', function () {
@@ -196,6 +314,7 @@
             });
         });
 
+        each('[data-sps-cats]', catRules);
         each('[data-sps-rule]', ruleExample);
 
         // Comparar con una hija: botón ocupado mientras carga

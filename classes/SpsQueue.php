@@ -115,6 +115,37 @@ class SpsQueue
         return (int)$db->getValue("SELECT COUNT(*) FROM `{$p}stockpricesync_queue` WHERE id_shop_remote = {$id} AND status = 'pending'");
     }
 
+    /**
+     * Productos cuya categoría por defecto (en esta tienda) está en $cats, para una tienda.
+     * Devuelve cuántos de esas categorías quedan pendientes para la tienda.
+     */
+    public static function enqueueCategories($idShopRemote, array $cats, $type = 'price')
+    {
+        $id = (int)$idShopRemote;
+        $cats = array_filter(array_map('intval', $cats));
+        if (!$id || !$cats) {
+            return 0;
+        }
+        $db = Db::getInstance();
+        $p = _DB_PREFIX_;
+        $idShop = (int)Context::getContext()->shop->id;
+        $now = date('Y-m-d H:i:s');
+        $in = implode(',', $cats);
+        $db->execute("UPDATE `{$p}stockpricesync_queue` q INNER JOIN `{$p}product_shop` ps ON ps.id_product = q.id_product AND ps.id_shop = {$idShop}
+            SET q.sync_type = IF(q.sync_type = '" . pSQL($type) . "', q.sync_type, 'both'), q.next_retry = NULL, q.date_upd = '{$now}'
+            WHERE q.id_shop_remote = {$id} AND q.status = 'pending' AND ps.id_category_default IN ({$in})");
+        $db->execute("INSERT INTO `{$p}stockpricesync_queue` (id_shop_remote, id_product, product_reference, sync_type, priority, status, attempts, date_add, date_upd)
+            SELECT {$id}, p.id_product, LEFT(p.reference, 64), '" . pSQL($type) . "', 0, 'pending', 0, '{$now}', '{$now}'
+            FROM `{$p}product` p
+            INNER JOIN `{$p}product_shop` ps ON ps.id_product = p.id_product AND ps.id_shop = {$idShop}
+            WHERE ps.id_category_default IN ({$in})
+              AND (p.reference <> '' OR p.ean13 <> ''
+                   OR EXISTS (SELECT 1 FROM `{$p}product_attribute` pa WHERE pa.id_product = p.id_product AND (pa.reference <> '' OR pa.ean13 <> '')))
+              AND NOT EXISTS (SELECT 1 FROM `{$p}stockpricesync_queue` q WHERE q.id_shop_remote = {$id} AND q.id_product = p.id_product AND q.status = 'pending')");
+        return (int)$db->getValue("SELECT COUNT(*) FROM `{$p}stockpricesync_queue` q INNER JOIN `{$p}product_shop` ps ON ps.id_product = q.id_product AND ps.id_shop = {$idShop}
+            WHERE q.id_shop_remote = {$id} AND q.status = 'pending' AND ps.id_category_default IN ({$in})");
+    }
+
     // ================================================================== enviar
 
     /** Al terminar la petición actual, sin que el cliente o el empleado esperen (solo con PHP-FPM) */

@@ -61,7 +61,7 @@ class SpsPayload
         }
 
         if ($wantPrice) {
-            $price = array('base' => (float)$p['price'], 'combos' => array(), 'rule' => SpsPriceRule::forPayload($shop));
+            $price = array('base' => (float)$p['price'], 'combos' => array(), 'rule' => SpsPriceRule::forPayload($shop, (int)$idProduct));
             foreach ($combos as $c) {
                 $price['combos'][] = array('reference' => (string)$c['reference'], 'ean13' => (string)$c['ean13'], 'impact' => (float)$c['price']);
             }

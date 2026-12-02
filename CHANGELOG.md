@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.3.0 — 2026-12-02
+
+- Regla de precio por categorías: además de «todo el catálogo», cada categoría puede llevar su propio % y su importe fijo. Se elige en un árbol con las categorías principales y sus subcategorías, cada una con su regla y sin heredar la de su madre.
+- Cuenta la categoría por defecto del producto. Si su categoría no tiene regla, el producto pasa con el precio de la principal tal cual, sin redondeo. El redondeo sigue siendo uno para toda la regla.
+- Funciona igual si la regla la pone la principal (con las categorías de la principal) o la hija (con las suyas).
+- Nuevo interruptor «El importe fijo lleva IVA»: «+2 € con IVA» se convierte a sin IVA con el IVA de cada producto en la hija.
+- Al cambiar la regla de unas categorías solo se reenvían sus productos, no todo el catálogo.
+- Hay que tener la 2.3.0 en la principal y en las hijas.
+
 ## 2.2.1 — 2026-11-30
 
 - «Productos sin pareja»: nuevo filtro por activos o no activos, y en cada producto un enlace a su ficha en el back-office de la hija y otro a su página en la tienda. El CSV también los lleva.

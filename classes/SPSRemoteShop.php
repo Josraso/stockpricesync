@@ -24,6 +24,8 @@ class SPSRemoteShop extends ObjectModel
     public $rule_percent = 0;
     public $rule_fixed = 0;
     public $rule_rounding = '';
+    public $rule_scope = 'all';
+    public $rule_fixed_tax = 0;
     public $remote_version = '';
     public $version_checked;
     public $last_sync;
@@ -47,6 +49,8 @@ class SPSRemoteShop extends ObjectModel
             'rule_percent'     => array('type' => self::TYPE_FLOAT, 'validate' => 'isFloat'),
             'rule_fixed'       => array('type' => self::TYPE_FLOAT, 'validate' => 'isFloat'),
             'rule_rounding'    => array('type' => self::TYPE_STRING, 'size' => 4),
+            'rule_scope'       => array('type' => self::TYPE_STRING, 'size' => 8),
+            'rule_fixed_tax'   => array('type' => self::TYPE_BOOL, 'validate' => 'isBool'),
             'remote_version'   => array('type' => self::TYPE_STRING, 'size' => 8),
             'version_checked'  => array('type' => self::TYPE_DATE, 'allow_null' => true),
             'last_sync'        => array('type' => self::TYPE_DATE, 'allow_null' => true),

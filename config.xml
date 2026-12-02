@@ -2,7 +2,7 @@
 <module>
     <name>stockpricesync</name>
     <displayName><![CDATA[Sincronizador de stock y precios]]></displayName>
-    <version><![CDATA[2.2.1]]></version>
+    <version><![CDATA[2.3.0]]></version>
     <description><![CDATA[Envía stock, precios y precios especiales de la tienda principal a sus tiendas hijas, emparejando por referencia.]]></description>
     <author><![CDATA[josra]]></author>
     <tab><![CDATA[administration]]></tab>

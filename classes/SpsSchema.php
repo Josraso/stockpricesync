@@ -33,6 +33,8 @@ class SpsSchema
             `rule_percent` DECIMAL(10,4) NOT NULL DEFAULT 0.0000,
             `rule_fixed` DECIMAL(12,4) NOT NULL DEFAULT 0.0000,
             `rule_rounding` VARCHAR(4) NOT NULL DEFAULT '',
+            `rule_scope` VARCHAR(8) NOT NULL DEFAULT 'all',
+            `rule_fixed_tax` TINYINT(1) UNSIGNED NOT NULL DEFAULT 0,
             `remote_version` VARCHAR(8) NOT NULL DEFAULT '',
             `version_checked` DATETIME DEFAULT NULL,
             `last_sync` DATETIME DEFAULT NULL,
@@ -99,6 +101,15 @@ class SpsSchema
             KEY `product_idx` (`id_product`)
         ) ENGINE={$e} DEFAULT CHARSET=utf8";
 
+        // Reglas de precio por categoría: las de la principal para cada hija (id_shop_remote) o las de la propia hija (0)
+        $q[] = "CREATE TABLE IF NOT EXISTS `{$p}stockpricesync_cat_rule` (
+            `id_shop_remote` INT(10) UNSIGNED NOT NULL DEFAULT 0,
+            `id_category` INT(10) UNSIGNED NOT NULL,
+            `percent` DECIMAL(10,4) NOT NULL DEFAULT 0.0000,
+            `fixed` DECIMAL(12,4) NOT NULL DEFAULT 0.0000,
+            PRIMARY KEY (`id_shop_remote`, `id_category`)
+        ) ENGINE={$e} DEFAULT CHARSET=utf8";
+
         $ok = true;
         foreach ($q as $sql) {
             $ok = Db::getInstance()->execute($sql) && $ok;
@@ -108,7 +119,7 @@ class SpsSchema
 
     public static function drop()
     {
-        foreach (array('stockpricesync_shop', 'stockpricesync_queue', 'stockpricesync_log', 'stockpricesync_sp') as $t) {
+        foreach (array('stockpricesync_shop', 'stockpricesync_queue', 'stockpricesync_log', 'stockpricesync_sp', 'stockpricesync_cat_rule') as $t) {
             Db::getInstance()->execute('DROP TABLE IF EXISTS `' . _DB_PREFIX_ . $t . '`');
         }
         return true;
@@ -138,6 +149,8 @@ class SpsSchema
                 'rule_percent'    => "ADD COLUMN `rule_percent` DECIMAL(10,4) NOT NULL DEFAULT 0.0000",
                 'rule_fixed'      => "ADD COLUMN `rule_fixed` DECIMAL(12,4) NOT NULL DEFAULT 0.0000",
                 'rule_rounding'   => "ADD COLUMN `rule_rounding` VARCHAR(4) NOT NULL DEFAULT ''",
+                'rule_scope'      => "ADD COLUMN `rule_scope` VARCHAR(8) NOT NULL DEFAULT 'all'",
+                'rule_fixed_tax'  => "ADD COLUMN `rule_fixed_tax` TINYINT(1) UNSIGNED NOT NULL DEFAULT 0",
                 'remote_version'  => "ADD COLUMN `remote_version` VARCHAR(8) NOT NULL DEFAULT ''",
                 'version_checked' => "ADD COLUMN `version_checked` DATETIME DEFAULT NULL",
                 'last_sync'       => "ADD COLUMN `last_sync` DATETIME DEFAULT NULL",
@@ -177,6 +190,8 @@ class SpsSchema
             'STOCKPRICESYNC_RULE_PERCENT' => 0,
             'STOCKPRICESYNC_RULE_FIXED' => 0,
             'STOCKPRICESYNC_RULE_ROUNDING' => '',
+            'STOCKPRICESYNC_RULE_SCOPE' => 'all',
+            'STOCKPRICESYNC_RULE_FIXED_TAX' => 0,
             'STOCKPRICESYNC_PRICE_OWNER' => '',
         ) as $k => $v) {
             if (Configuration::get($k) === false) {

@@ -317,7 +317,7 @@ class SpsReceiver
     {
         $db = Db::getInstance();
         $idShop = (int)Context::getContext()->shop->id;
-        $rule = SpsPriceRule::resolve(isset($price['rule']) ? $price['rule'] : null);
+        $rule = SpsPriceRule::resolve(isset($price['rule']) ? $price['rule'] : null, $idProduct);
         if (isset($price['rule']['owner'])) {
             Configuration::updateValue('STOCKPRICESYNC_PRICE_OWNER', $price['rule']['owner'] === SpsPriceRule::OWNER_MASTER ? 'master' : 'slave');
         }
@@ -405,7 +405,7 @@ class SpsReceiver
     private function applySpecific($idProduct, array $specific, $payloadRule, $ref)
     {
         $db = Db::getInstance();
-        $rule = SpsPriceRule::resolve($payloadRule);
+        $rule = SpsPriceRule::resolve($payloadRule, $idProduct);
         $tax = (float)SpsPriceRule::groupRate((int)$db->getValue(
             'SELECT id_tax_rules_group FROM `' . _DB_PREFIX_ . 'product_shop` WHERE id_product = ' . (int)$idProduct . ' AND id_shop = ' . (int)Context::getContext()->shop->id
         ));

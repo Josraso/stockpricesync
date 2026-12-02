@@ -15,8 +15,8 @@ require_once dirname(__FILE__) . '/classes/SpsLoader.php';
 
 class StockPriceSync extends Module
 {
-    const MODULE_VERSION = '2.2.1';
-    const VERSION_SCHEMA = '2.0.0';
+    const MODULE_VERSION = '2.3.0';
+    const VERSION_SCHEMA = '2.3.0';
 
     private $msgs = array('ok' => array(), 'warning' => array(), 'error' => array());
 
@@ -74,7 +74,7 @@ class StockPriceSync extends Module
         $this->getUpdater()->notifyUninstall();
         SpsSchema::drop();
         foreach (array('SHOP_TYPE', 'MAIN_SHOP_URL', 'API_KEY', 'SHOP_NAME', 'SYNC_STOCK', 'SYNC_PRICE', 'REAL_TIME_SYNC', 'BATCH_SIZE',
-            'VERIFY_SSL', 'CRON_TOKEN', 'LOG_DAYS', 'NIGHTLY', 'NIGHTLY_LAST', 'RULE_PERCENT', 'RULE_FIXED', 'RULE_ROUNDING', 'PRICE_OWNER',
+            'VERIFY_SSL', 'CRON_TOKEN', 'LOG_DAYS', 'NIGHTLY', 'NIGHTLY_LAST', 'RULE_PERCENT', 'RULE_FIXED', 'RULE_ROUNDING', 'RULE_SCOPE', 'RULE_FIXED_TAX', 'PRICE_OWNER',
             'MASTER_RULE', 'MAIN_VERSION', 'MAIN_NAME', 'LAST_RECEIVED', 'LAST_CRON', 'SCHEMA_2', 'ADMIN_DIR') as $k) {
             Configuration::deleteByName('STOCKPRICESYNC_' . $k);
         }
@@ -375,6 +375,52 @@ class StockPriceSync extends Module
             array('id' => $name . '_on', 'value' => 1, 'label' => 'Sí'),
             array('id' => $name . '_off', 'value' => 0, 'label' => 'No'),
         ));
+    }
+
+    private function scopeInput($name, $where)
+    {
+        return array('type' => 'radio', 'label' => 'Aplicar la regla a', 'name' => $name, 'values' => array(
+            array('id' => $name . '_all', 'value' => SpsPriceRule::SCOPE_ALL, 'label' => 'Todo el catálogo (el mismo % e importe para todos los productos)'),
+            array('id' => $name . '_cat', 'value' => SpsPriceRule::SCOPE_CAT, 'label' => 'Por categorías: cada una con su % e importe, según la ' . $where),
+        ));
+    }
+
+    /** Árbol de categorías con las reglas guardadas (o las recién enviadas si el formulario tuvo errores) */
+    private function catRulesHtml($idShopRemote, $where)
+    {
+        $rules = SpsPriceRule::catRules($idShopRemote);
+        if (Tools::getIsset('cat_pct')) {
+            $rules = array();
+            $pct = (array)Tools::getValue('cat_pct');
+            $fix = (array)Tools::getValue('cat_fix');
+            foreach ($pct as $idCat => $v) {
+                $p = (float)str_replace(',', '.', (string)$v);
+                $f = isset($fix[$idCat]) ? (float)str_replace(',', '.', (string)$fix[$idCat]) : 0;
+                if ($p != 0 || $f != 0) {
+                    $rules[(int)$idCat] = array('percent' => $p, 'fixed' => $f);
+                }
+            }
+        }
+        return $this->tpl('cat_rules.tpl', array(
+            'sps_cat_tree'  => SpsPriceRule::categoryTree(),
+            'sps_cat_rules' => $rules,
+            'sps_cat_where' => $where,
+        ));
+    }
+
+    /** Hija: referencias (o EAN) de los productos cuya categoría por defecto está en $cats */
+    private function refsInCategories(array $cats)
+    {
+        $rows = Db::getInstance()->executeS(
+            'SELECT p.reference, p.ean13 FROM `' . _DB_PREFIX_ . 'product` p
+             INNER JOIN `' . _DB_PREFIX_ . 'product_shop` ps ON ps.id_product = p.id_product AND ps.id_shop = ' . (int)$this->context->shop->id . '
+             WHERE ps.id_category_default IN (' . implode(',', array_map('intval', $cats)) . ') AND (p.reference <> \'\' OR p.ean13 <> \'\')'
+        ) ?: array();
+        $refs = array();
+        foreach ($rows as $r) {
+            $refs[] = $r['reference'] !== '' ? $r['reference'] : $r['ean13'];
+        }
+        return array_values(array_unique($refs));
     }
 
     private function roundingOptions()
@@ -685,7 +731,9 @@ class StockPriceSync extends Module
             $s['pending'] = isset($q['by_shop'][(int)$s['id_shop_remote']]) ? $q['by_shop'][(int)$s['id_shop_remote']]['pending'] : 0;
             $s['failed'] = isset($q['by_shop'][(int)$s['id_shop_remote']]) ? $q['by_shop'][(int)$s['id_shop_remote']]['failed'] : 0;
             $s['last_sync_fmt'] = self::fmtDate($s['last_sync']);
-            $s['rule_text'] = SpsPriceRule::owner($s) === 'master' ? 'Principal: ' . SpsPriceRule::describe(SpsPriceRule::fromShop($s)) : 'La pone la hija';
+            $s['rule_text'] = SpsPriceRule::owner($s) === 'master'
+                ? 'Principal: ' . SpsPriceRule::describe(array_merge(SpsPriceRule::fromShop($s), array('cats' => count(SpsPriceRule::catRules((int)$s['id_shop_remote'])))))
+                : 'La pone la hija';
         }
         unset($s);
         return $this->tpl('shops.tpl', array('sps_shops' => $shops));
@@ -698,6 +746,7 @@ class StockPriceSync extends Module
         $values = $shop ? $shop : array(
             'id_shop_remote' => 0, 'name' => '', 'url' => '', 'api_key' => SpsApi::randomKey(), 'active' => 1, 'sync_stock' => 1, 'sync_price' => 1,
             'sync_specific' => 0, 'price_owner' => 'slave', 'rule_percent' => 0, 'rule_fixed' => 0, 'rule_rounding' => '',
+            'rule_scope' => 'all', 'rule_fixed_tax' => 0,
         );
         if (Tools::isSubmit('submitSpsShop')) {
             foreach (array_keys($values) as $k) {
@@ -708,6 +757,9 @@ class StockPriceSync extends Module
         }
         $values['rule_percent'] = (float)$values['rule_percent'];
         $values['rule_fixed'] = (float)$values['rule_fixed'];
+        $values['rule_scope'] = $values['rule_scope'] === SpsPriceRule::SCOPE_CAT ? SpsPriceRule::SCOPE_CAT : SpsPriceRule::SCOPE_ALL;
+        $values['rule_fixed_tax'] = (int)$values['rule_fixed_tax'];
+        $values['sps_cats'] = '';
 
         $form = array('form' => array(
             'legend' => array('title' => $isNew ? 'Nueva tienda hija' : 'Tienda hija: ' . $shop['name'], 'icon' => 'icon-sitemap'),
@@ -726,10 +778,14 @@ class StockPriceSync extends Module
                     array('id' => 'po_slave', 'value' => 'slave', 'label' => 'La tienda hija (su dueño pone su incremento en su panel). Lo de abajo no se aplica.'),
                     array('id' => 'po_master', 'value' => 'master', 'label' => 'Esta tienda principal: se aplica la regla de abajo y la de la hija queda bloqueada.'),
                 ), 'desc' => 'Solo se aplica una regla, nunca las dos.'),
+                $this->scopeInput('rule_scope', 'categoría por defecto del producto en esta tienda principal'),
                 array('type' => 'text', 'label' => 'Incremento en %', 'name' => 'rule_percent', 'suffix' => '%', 'col' => 2, 'desc' => 'Negativo para bajar (−10). Se aplica al precio y a las combinaciones.'),
-                array('type' => 'text', 'label' => 'Importe fijo sin IVA', 'name' => 'rule_fixed', 'suffix' => '€', 'col' => 2, 'desc' => 'Se suma a cada producto (negativo para restar).'),
+                array('type' => 'text', 'label' => 'Importe fijo', 'name' => 'rule_fixed', 'suffix' => '€', 'col' => 2, 'desc' => 'Se suma a cada producto (negativo para restar).'),
+                $this->sw('rule_fixed_tax', 'El importe fijo lleva IVA', 'Sí: «+2 €» es con IVA y se le quita el IVA de cada producto en la hija. No: es sin IVA. Vale para toda la regla, también por categorías.'),
                 array('type' => 'select', 'label' => 'Redondeo del precio final con IVA', 'name' => 'rule_rounding', 'options' => $this->roundingOptions(),
-                    'desc' => 'Siempre hacia arriba, con el IVA de cada producto en la hija.'),
+                    'desc' => 'Siempre hacia arriba, con el IVA de cada producto en la hija. Uno para toda la regla.'),
+                array('type' => 'html', 'label' => 'Reglas por categoría', 'name' => 'sps_cats',
+                    'html_content' => $this->catRulesHtml((int)$id, 'main')),
             ),
             'buttons' => array(array('href' => $this->baseUrl() . '&sps_section=shops', 'title' => 'Volver', 'icon' => 'process-icon-back')),
             'submit' => array('title' => 'Guardar'),
@@ -763,7 +819,8 @@ class StockPriceSync extends Module
         }
         $shop = new SPSRemoteShop($id ?: null);
         $before = $id ? SPSRemoteShop::getRow($id) : false;
-        $rule = SpsPriceRule::make(str_replace(',', '.', Tools::getValue('rule_percent')), str_replace(',', '.', Tools::getValue('rule_fixed')), Tools::getValue('rule_rounding'));
+        $rule = SpsPriceRule::make(str_replace(',', '.', Tools::getValue('rule_percent')), str_replace(',', '.', Tools::getValue('rule_fixed')), Tools::getValue('rule_rounding'),
+            Tools::getValue('rule_fixed_tax'), Tools::getValue('rule_scope'));
         $shop->name = $name;
         $shop->url = $url;
         $shop->api_key = $key;
@@ -775,6 +832,8 @@ class StockPriceSync extends Module
         $shop->rule_percent = $rule['percent'];
         $shop->rule_fixed = $rule['fixed'];
         $shop->rule_rounding = $rule['rounding'];
+        $shop->rule_scope = $rule['scope'];
+        $shop->rule_fixed_tax = $rule['fixed_tax'];
         $shop->price_percentage = 0;
         if (!$id) {
             $shop->date_add = date('Y-m-d H:i:s');
@@ -794,7 +853,13 @@ class StockPriceSync extends Module
             $this->msg('error', 'No se ha podido guardar la tienda (revisa los datos).');
             return false;
         }
+        $changedCats = Tools::getIsset('cat_pct') || Tools::getIsset('cat_fix')
+            ? SpsPriceRule::saveCatRules((int)$shop->id, Tools::getValue('cat_pct'), Tools::getValue('cat_fix'))
+            : array();
         $msg = 'Tienda «' . $name . '» guardada.';
+        if ($rule['scope'] === SpsPriceRule::SCOPE_CAT) {
+            $msg .= ' Reglas por categoría: ' . count(SpsPriceRule::catRules((int)$shop->id)) . '.';
+        }
         if (!$before) {
             $msg .= ' Ahora pega la clave en la hija y pulsa «Probar»; después «Enviar todo».';
         } elseif ($shop->active) {
@@ -807,6 +872,9 @@ class StockPriceSync extends Module
                 $type = $priceChange && $stockOn ? 'both' : ($priceChange ? 'price' : 'stock');
                 $n = SpsQueue::enqueueAll((int)$shop->id, $type);
                 $msg .= ' Como ha cambiado ' . ($priceChange ? 'la forma de calcular el precio' : 'el envío de stock') . ', se reenvían ' . $n . ' productos.';
+            } elseif ($changedCats && $shop->price_owner === 'master' && $rule['scope'] === SpsPriceRule::SCOPE_CAT && (int)$shop->sync_price) {
+                $n = SpsQueue::enqueueCategories((int)$shop->id, $changedCats, 'price');
+                $msg .= ' Ha cambiado la regla de ' . count($changedCats) . ' categorías: se reenvían sus ' . $n . ' productos.';
             }
         }
         return $this->redirect('shops', '', $msg);
@@ -905,13 +973,31 @@ class StockPriceSync extends Module
             } else {
                 $before = SpsPriceRule::local();
                 $rule = SpsPriceRule::make(str_replace(',', '.', Tools::getValue('STOCKPRICESYNC_RULE_PERCENT')),
-                    str_replace(',', '.', Tools::getValue('STOCKPRICESYNC_RULE_FIXED')), Tools::getValue('STOCKPRICESYNC_RULE_ROUNDING'));
+                    str_replace(',', '.', Tools::getValue('STOCKPRICESYNC_RULE_FIXED')), Tools::getValue('STOCKPRICESYNC_RULE_ROUNDING'),
+                    Tools::getValue('STOCKPRICESYNC_RULE_FIXED_TAX'), Tools::getValue('STOCKPRICESYNC_RULE_SCOPE'));
                 Configuration::updateValue('STOCKPRICESYNC_RULE_PERCENT', $rule['percent']);
                 Configuration::updateValue('STOCKPRICESYNC_RULE_FIXED', $rule['fixed']);
                 Configuration::updateValue('STOCKPRICESYNC_RULE_ROUNDING', $rule['rounding']);
+                Configuration::updateValue('STOCKPRICESYNC_RULE_SCOPE', $rule['scope']);
+                Configuration::updateValue('STOCKPRICESYNC_RULE_FIXED_TAX', $rule['fixed_tax']);
+                $changedCats = Tools::getIsset('cat_pct') || Tools::getIsset('cat_fix')
+                    ? SpsPriceRule::saveCatRules(SpsPriceRule::LOCAL, Tools::getValue('cat_pct'), Tools::getValue('cat_fix'))
+                    : array();
+                if ($rule['scope'] === SpsPriceRule::SCOPE_CAT) {
+                    $rule['cats'] = count(SpsPriceRule::catRules(SpsPriceRule::LOCAL));
+                }
                 $msg = 'Regla guardada: ' . SpsPriceRule::describe($rule) . '.';
+                unset($rule['cats']);
+                // Se pide a la principal que reenvíe: todo si cambia la regla general; si solo cambian categorías, sus productos
+                $refs = null;
                 if ($rule != $before) {
-                    $r = $this->askMain('price', array());
+                    $refs = array();
+                } elseif ($changedCats && $rule['scope'] === SpsPriceRule::SCOPE_CAT) {
+                    $refs = $this->refsInCategories($changedCats);
+                    $refs = !$refs ? null : (count($refs) > 1000 ? array() : $refs);
+                }
+                if ($refs !== null) {
+                    $r = $this->askMain('price', $refs);
                     $msg .= ' ' . ($r['success'] ? $r['message'] : 'Pero no se ha podido pedir a la principal que reenvíe los precios: ' . $r['error'] . ' Pídelo desde «Conexión».');
                 }
                 return $this->redirect('price', '', $msg);
@@ -932,10 +1018,14 @@ class StockPriceSync extends Module
         $form = array('form' => array(
             'legend' => array('title' => 'Regla de precio de esta tienda', 'icon' => 'icon-tag'),
             'input' => array(
+                $this->scopeInput('STOCKPRICESYNC_RULE_SCOPE', 'categoría por defecto del producto en esta tienda'),
                 array('type' => 'text', 'label' => 'Incremento en %', 'name' => 'STOCKPRICESYNC_RULE_PERCENT', 'suffix' => '%', 'col' => 2, 'desc' => 'Negativo para bajar (−10).'),
-                array('type' => 'text', 'label' => 'Importe fijo sin IVA', 'name' => 'STOCKPRICESYNC_RULE_FIXED', 'suffix' => '€', 'col' => 2),
+                array('type' => 'text', 'label' => 'Importe fijo', 'name' => 'STOCKPRICESYNC_RULE_FIXED', 'suffix' => '€', 'col' => 2),
+                $this->sw('STOCKPRICESYNC_RULE_FIXED_TAX', 'El importe fijo lleva IVA', 'Sí: «+2 €» es con IVA y se le quita el IVA de cada producto. No: es sin IVA. Vale para toda la regla, también por categorías.'),
                 array('type' => 'select', 'label' => 'Redondeo del precio final con IVA', 'name' => 'STOCKPRICESYNC_RULE_ROUNDING', 'options' => $this->roundingOptions(),
-                    'desc' => 'Siempre hacia arriba, con el IVA de cada producto de esta tienda.'),
+                    'desc' => 'Siempre hacia arriba, con el IVA de cada producto de esta tienda. Uno para toda la regla.'),
+                array('type' => 'html', 'label' => 'Reglas por categoría', 'name' => 'sps_cats',
+                    'html_content' => $this->catRulesHtml(SpsPriceRule::LOCAL, 'child')),
             ),
             'submit' => array('title' => 'Guardar y recalcular'),
         ));
@@ -943,6 +1033,9 @@ class StockPriceSync extends Module
             'STOCKPRICESYNC_RULE_PERCENT'  => (float)$rule['percent'],
             'STOCKPRICESYNC_RULE_FIXED'    => (float)$rule['fixed'],
             'STOCKPRICESYNC_RULE_ROUNDING' => $rule['rounding'],
+            'STOCKPRICESYNC_RULE_SCOPE'    => $rule['scope'],
+            'STOCKPRICESYNC_RULE_FIXED_TAX' => (int)$rule['fixed_tax'],
+            'sps_cats'                     => '',
         ))->generateForm(array($form)) . $this->tpl('rule_help.tpl', array('sps_rate' => $rate, 'sps_shop' => false, 'sps_is_new' => false));
     }
 
